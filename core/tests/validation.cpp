@@ -276,6 +276,125 @@ int main() {
         aero_fly(in2, o);
         report(o[0] == 1, "fly: brick verdict", fmt2("verdict=%.0f (1=insufficient lift) L/W=%.3f", o[0], o[3]));
     }
+    // ---- Input-sensitivity regression suite (v1.1) ----
+    // Defect reported from device: aiming airflow away changed nothing in
+    // graphs/results. Every solver must respond to every input it depends
+    // on, physically; no two distinct configurations may return identical
+    // result sets. These tests exercise the exact UI data paths
+    // (aero_effective_wind -> aero_vlm_wind / aero_sweep / aero_panel).
+    {
+        double env[3] = {25 * std::cos(4 * 3.14159265 / 180), 25 * std::sin(4 * 3.14159265 / 180), 0};
+        double cen[3] = {0, 0, 0};
+        auto eff = [&](double dx, double dy, double dz, double cy, double w[3], double* wt) {
+            double src[8] = {0, cy, 0, dx, dy, dz, 20, 0.5};
+            aero_effective_wind(env, src, 1, cen, w, wt);
+        };
+        double w_toward[3], w_away[3], w_cross[3], w_far[3], wt = -1;
+        eff(1, 0, 0, 0, w_toward, &wt);
+        eff(-1, 0, 0, 0, w_away, nullptr);
+        eff(0, 0, 1, 0, w_cross, nullptr);
+        double wt_far = -1; eff(1, 0, 0, 3.0, w_far, &wt_far);
+        auto sp = [](double w[3]) { return std::sqrt(w[0]*w[0] + w[1]*w[1] + w[2]*w[2]); };
+        report(sp(w_toward) > 44 && sp(w_away) < 6 && w_cross[2] == 20 && wt == 1.0 && wt_far < 0.01,
+               "effective wind: source direction",
+               fmt3("|toward|=%.1f |away|=%.1f cross_z=%.1f", sp(w_toward), sp(w_away), w_cross[2]) +
+               fmt(" far_weight=%.4f", wt_far));
+        double wa[6]; double rev[3] = {-20, 0, 0}; aero_wind_angles(rev, wa);
+        double crs[3] = {0, 0, 20}; double wa2[6]; aero_wind_angles(crs, wa2);
+        report(((int)wa[4] & 1) && ((int)wa[4] & 2) && ((int)wa2[4] & 4),
+               "wind angles validity flags",
+               fmt2("reversed flags=%.0f crosswind flags=%.0f", wa[4], wa2[4]));
+        // VLM wind-direction matrix (source-only winds, 20 m/s).
+        auto vlm_w = [&](double vx, double vy, double vz, double o[10], double F[3]) {
+            return aero_vlm_wind(2, 0.35, 0.22, 5, 3, vx, vy, vz, 1.225, 0.008, 24, 6, nullptr, o, F);
+        };
+        double o_head[10], o_rev[10], o_above[10], o_below[10], F[3];
+        double a4 = 4 * 3.14159265 / 180;
+        vlm_w(20 * std::cos(a4), 20 * std::sin(a4), 0, o_head, F);
+        vlm_w(-20 * std::cos(a4), -20 * std::sin(a4), 0, o_rev, F);
+        vlm_w(0, -20, 0, o_above, F);
+        vlm_w(0, 20, 0, o_below, F);
+        double o_cross[10]; int rc_cross = vlm_w(0, 0, 20, o_cross, F);
+        report(o_head[0] > 0.25 && o_rev[0] < -0.1 && o_above[0] < -0.5 && o_below[0] > 0.5,
+               "VLM wind direction matrix",
+               fmt3("Cl head=%+.3f reversed=%+.3f above=%+.3f", o_head[0], o_rev[0], o_above[0]) +
+               fmt(" below=%+.3f", o_below[0]));
+        report(rc_cross != 0, "VLM crosswind refuses (singular wake)",
+               fmt("rc=%.0f (nonzero = labelled refusal)", (double)rc_cross));
+        // Speed/density scaling: lift ~ V^2 and ~ rho.
+        double o_fast[10], o_thin[10];
+        vlm_w(40 * std::cos(a4), 40 * std::sin(a4), 0, o_fast, F);
+        aero_vlm_wind(2, 0.35, 0.22, 5, 3, 20 * std::cos(a4), 20 * std::sin(a4), 0,
+                      0.6125, 0.008, 24, 6, nullptr, o_thin, F);
+        report(near(o_fast[3] / o_head[3], 4.0, 0.05) && near(o_thin[3] / o_head[3], 0.5, 0.02),
+               "VLM lift scaling V^2 / rho",
+               fmt2("2x speed lift x%.2f, half rho lift x%.2f", o_fast[3] / o_head[3], o_thin[3] / o_head[3]));
+        report(o_head[5] > 0.8 && o_head[5] < 1.0, "VLM span efficiency physical",
+               fmt("e=%.3f (0.8..1.0, not clamped 1.000)", o_head[5]));
+        // Sweep series (the exact graph data) must differ by base wind.
+        double wing[6] = {2, 0.35, 0.22, 5, 3, 0.008};
+        double xs[3] = {-5, 5, 15};
+        double sw_head[21], sw_away[21], sw_down[21];
+        aero_sweep(wing, "2412", 1.225, 1.81e-5, w_toward, 0, xs, 3, sw_head);
+        aero_sweep(wing, "2412", 1.225, 1.81e-5, w_away, 0, xs, 3, sw_away);
+        double w_down[3]; eff(0, -1, 0, 0, w_down, nullptr);
+        aero_sweep(wing, "2412", 1.225, 1.81e-5, w_down, 0, xs, 3, sw_down);
+        bool sweep_differs = std::fabs(sw_head[8] - sw_away[8]) > 0.1 &&
+                             std::fabs(sw_head[8] - sw_down[8]) > 0.5 && sw_down[8] < 0;
+        report(sweep_differs, "sweep graph responds to wind direction",
+               fmt3("Cl@+5 toward=%+.3f away=%+.3f down=%+.3f", sw_head[8], sw_away[8], sw_down[8]));
+        // Level 1 scaling exactness.
+        double b1[5], b2[5];
+        aero_basic(1.225, 25, 1.81e-5, 340.3, 0.57, 0.285, 0.03, 0.5, b1);
+        aero_basic(1.225, 50, 1.81e-5, 340.3, 0.57, 0.285, 0.03, 0.5, b2);
+        report(near(b2[4] / b1[4], 4.0, 1e-9) && near(b2[0] / b1[0], 4.0, 1e-9),
+               "Level1 q/lift scale with V^2", fmt("lift ratio=%.3f", b2[4] / b1[4]));
+        // Section / lifting-line / buildup / fly sensitivity (no identical sets).
+        double sec1[10], sec2[10], ll1[6], ll2[6], db1[6], db2[6];
+        aero_section("2412", 4, 1e6, sec1); aero_section("2412", -4, 1e6, sec2);
+        aero_lifting_line(2, 0.35, 0.22, 4, 6.283, ll1);
+        aero_lifting_line(2, 0.35, 0.22, -4, 6.283, ll2);
+        aero_drag_buildup(1e6, 1.2, 0.57, 1.15, 0.0, 7, 0.9, 383, db1);
+        aero_drag_buildup(1e6, 1.2, 0.57, 1.15, 1.0, 7, 0.9, 383, db2);
+        report(sec1[0] > 0.5 && sec2[0] < 0 && ll1[0] > 0.3 && ll2[0] < -0.3 && db2[4] > db1[4] * 3,
+               "section/LL/buildup sensitivity",
+               fmt3("cl %+.3f/%+.3f LL Cl %+.3f", sec1[0], sec2[0], ll1[0]) +
+               fmt3("/%+.3f Cd tot %.4f->%.4f", ll2[0], db1[4], db2[4]));
+    }
+    // Panel direction sensitivity + honest refusal normal to thin wing.
+    {
+        int h = aero_mesh_sample("wing", 1.0);
+        int tc = aero_mesh_triangle_count(h);
+        std::vector<double> cp_head(tc), cp_cross(tc);
+        double F[3], M[3], d[4];
+        int rc1 = aero_panel(h, 25, 0, 0, 1.225, 0.125, cp_head.data(), F, M, d);
+        double resid_head = d[3];
+        int rc2 = aero_panel(h, 0, 0, 25, 1.225, 0.125, cp_cross.data(), F, M, d);
+        double maxdiff = 0;
+        for (int i = 0; i < tc; i++) maxdiff = std::max(maxdiff, std::fabs(cp_head[i] - cp_cross[i]));
+        int rc3 = aero_panel(h, 0, -25, 0, 1.225, 0.125, nullptr, F, M, d);
+        report(rc1 == 0 && rc2 == 0 && maxdiff > 0.2 && resid_head < 1e-6,
+               "panel Cp responds to wind direction",
+               fmt2("max Cp diff head-vs-cross=%.3f resid=%.1e", maxdiff, resid_head));
+        report(rc3 != 0, "panel refuses flow normal to thin wing",
+               fmt("rc=%.0f (nonzero = labelled refusal, not garbage Cp)", (double)rc3));
+        aero_mesh_free(h);
+    }
+    // LBM local jet: sign flips with direction, magnitude physical.
+    {
+        int h = aero_mesh_sample("sphere", 0.5);
+        double F1[3], F2[3], M[3], d[8];
+        double src1[8] = {0,0,0, 1,0,0, 15, 0.4};
+        double src2[8] = {0,0,0, -1,0,0, 15, 0.4};
+        int rc1 = aero_lbm(h, 48, 32, 32, 2.0, 1.4, 1.4, 1.225, 1.81e-5, 0.196, 200,
+                           src1, 1, F1, M, d, nullptr, nullptr, nullptr, nullptr);
+        int rc2 = aero_lbm(h, 48, 32, 32, 2.0, 1.4, 1.4, 1.225, 1.81e-5, 0.196, 200,
+                           src2, 1, F2, M, d, nullptr, nullptr, nullptr, nullptr);
+        report(rc1 == 0 && rc2 == 0 && F1[0] > 1 && F2[0] < -1 && std::fabs(F1[0]) < 300,
+               "LBM local jet direction + sane force",
+               fmt2("Fx jet+x=%.1f N jet-x=%.1f N (was 4409 N in v1.0)", F1[0], F2[0]));
+        aero_mesh_free(h);
+    }
     // LBM sphere Cd at Re ~ 1000 (reference ~0.43-0.5; coarse grid + tau
     // clamp make the effective Re lower, reported honestly).
     {

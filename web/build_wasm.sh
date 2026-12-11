@@ -37,7 +37,7 @@ echo "core sources: ${SRCS[*]}"
 EXPORTS='["_aero_version","_aero_last_error","_aero_isa","_aero_basic",
 "_aero_mesh_load","_aero_mesh_sample","_aero_mesh_free","_aero_mesh_vertex_count",
 "_aero_mesh_triangle_count","_aero_mesh_copy","_aero_mesh_stats","_aero_panel",
-"_aero_vlm","_aero_lifting_line","_aero_section","_aero_drag_buildup","_aero_lbm",
+"_aero_vlm","_aero_effective_wind","_aero_wind_angles","_aero_vlm_wind","_aero_sweep","_aero_lifting_line","_aero_section","_aero_drag_buildup","_aero_lbm",
 "_aero_rigid_step","_aero_fly","_malloc","_free"]'
 EXPORTS="$(echo "$EXPORTS" | tr -d '\n ')"
 

@@ -2,7 +2,7 @@
 
 Native SwiftUI + Metal front end for the shared AeroLab C++ core
 (`../core`, C API in `../core/include/aerocore.h`). Bundle ID
-`com.user.aerolab`, version 1.0 (build 1), deployment target iOS 17,
+`com.user.aerolab`, version 1.1 (build 2), deployment target iOS 17,
 iPad-first with a compact layout on iPhone.
 
 ## Build
@@ -41,7 +41,7 @@ unsigned: sideload/sign it with your usual tool before installing.
 | `AeroLab/ContentView.swift` | Split-view layout, viewport overlays (legend, views, run banner), shared controls |
 | `AeroLab/Panels.swift` | Model, Environment, Airflow Sources, Forces panels |
 | `AeroLab/Panels2.swift` | Solver, Results, Will It Fly, Learn, Projects panels |
-| `AeroLab/GraphsView.swift` | Swift Charts sweeps (real VLM + section calls per point) |
+| `AeroLab/GraphsView.swift` | Swift Charts sweeps (core aero_sweep series) |
 | `AeroLab/MetalView.swift` | MTKView renderer, orbit/pan/pinch + Pencil gestures, axes/arrows/force vectors, CPU streamline advection through the LBM field |
 | `AeroLab/Shaders.metal` | Mesh (two-sided diffuse) and line pipelines |
 | `AeroLab/AeroLab-Bridging-Header.h` | Imports `aerocore.h` from `AeroLab/Core/` |
@@ -64,7 +64,7 @@ same axes (azimuth 0 = +X toward +Z, elevation toward +Y).
 
 ## What it does
 
-- Import STL/OBJ/PLY/3MF or load built-in samples (wing, aircraft,
+- Import STL/OBJ/PLY/3MF through the Files picker or Open In/share sheet (copied into Documents/ImportedModels), or load built-in samples (wing, aircraft,
   airfoil, sphere, cylinder, cube); mesh statistics and watertightness.
 - ISA or custom atmosphere, wind speed/AoA/yaw, multiple local airflow
   sources, gravity + point forces with a live resultant.
@@ -99,11 +99,15 @@ same axes (azimuth 0 = +X toward +Z, elevation toward +Y).
   limited by grid resolution, domain size (auto: ~3×2.2×2.2 bounding
   boxes), and step count. High grids are slow and memory-hungry; the app
   warns before you run them.
-- Airflow sources and streamlines only affect/appear in Level 3.
+- Airflow sources drive every solver via effective wind (spatial weight at
+  the model centre for Level 1/2/sweeps/fly; spatially resolved in Level 3).
+  Streamlines appear only from a current Level 3 field and hide when stale.
   Velocity/pressure colouring after Level 2 is derived from Cp via
   Bernoulli and labelled as such.
-- Placement (position/rotation/scale) is visual only; aerodynamics uses
-  the mesh as loaded plus Environment AoA/yaw.
+- Placement feeds aerodynamics: rotation turns wind/sources into the body
+  frame, scale scales area/forces/moments, position changes source weights.
+- Input changes mark results/sweeps/fly/fields stale; stale data is never
+  presented as current, including in CSV/PDF exports.
 - The LBM viscosity argument is **dynamic viscosity mu (Pa·s)**
   (`atmosphere[3]`), per `aerocore.h`; the core derives nu = mu/rho
   internally. Do not pass kinematic viscosity.

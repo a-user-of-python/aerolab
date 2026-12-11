@@ -8,6 +8,7 @@ struct AeroLabApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(state)
+                .onOpenURL { url in state.handleOpenURL(url) }
         }
     }
 }

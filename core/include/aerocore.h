@@ -76,6 +76,50 @@ int aero_lbm(int h, int nx,int ny,int nz, double domain_x,double domain_y,double
              float* field_out, double* cp_out,
              aero_progress_cb progress_cb, void* user);
 
+// Effective relative wind at the model centre: environment wind plus every
+// airflow source's contribution. Global sources (radius<=0) contribute their
+// full velocity vector; local sources contribute with a spatial weight that
+// is 1 inside their radius and falls off Gaussianly outside it, so a jet
+// aimed at the model drives Level 1/2/sweeps/graphs, a jet aimed away or
+// positioned far away does not, and reversing a source reverses its effect.
+// This is an idealized superposition at the model centre, labelled as such
+// in the UIs; the LBM solver resolves the spatial interaction instead.
+// sources: n_sources * 8 doubles, same records as aero_lbm.
+// weights_out: optional per-source weight actually applied (may be NULL).
+void aero_effective_wind(const double env_wind[3], const double* sources, int n_sources,
+                         const double centroid[3], double out_wind[3], double* weights_out);
+
+// Decompose a relative-wind vector. out[6]: speed, effective AoA deg
+// (atan2(vy,vx), -180..180), sideslip beta deg (asin(vz/speed)),
+// in-plane speed sqrt(vx^2+vy^2), validity flags, dynamic-pressure factor
+// (speed^2). Flags: 1 = flow from behind (vx<0, reversed), 2 = |AoA|>15 deg
+// (outside linear attached-flow range), 4 = |beta|>30 deg (strong crosswind),
+// 8 = near-zero speed. Solvers that assume attached flow from ahead must
+// label results when flags 1/2/4 are set; they must never silently return
+// the headwind numbers.
+void aero_wind_angles(const double wind[3], double out[6]);
+
+// Vortex-lattice wing analysis for an arbitrary relative-wind vector
+// (object frame). Same out[10] layout as aero_vlm; lift/drag are decomposed
+// on wind axes (drag along wind, lift perpendicular in the +Y sense), and
+// force[3] receives the full Kutta-Joukowski force vector including side
+// force. Reversed/cross/vertical winds produce physically signed results;
+// validity labelling is via aero_wind_angles flags.
+int aero_vlm_wind(double span,double root_chord,double tip_chord,double sweep_deg,double dihedral_deg,
+                  double vx,double vy,double vz,double rho,double cd_profile,
+                  int n_span,int n_chord,double* spanwise_cl,double out[10],double force[3]);
+
+// Sweep series exactly as plotted by the UIs (single core implementation so
+// graphs can never diverge from the solvers). wing[6]: span, root_chord,
+// tip_chord, sweep_deg, dihedral_deg, cd_profile. base_wind is the current
+// effective relative wind: mode 0 rotates it about the span (Z) axis by each
+// x (AoA offset, degrees); mode 1 scales it to each x (speed, m/s) keeping
+// direction. Cd = VLM induced + section profile drag when the section solve
+// is in its valid range, else induced + cd_profile.
+// out: n * 7 doubles per point: x, Cl, Cd, L/D, lift N, drag N, q Pa.
+int aero_sweep(const double wing[6], const char* naca4, double rho, double mu,
+               const double base_wind[3], int mode, const double* xs, int n, double* out);
+
 // 6-DOF rigid body step. state[13]: pos xyz, vel xyz, quat wxyz, angvel xyz (body frame)
 // force_world[3], torque_body[3], mass, inertia diag[3], dt. Integrates in place (RK4 for rotation approx: semi-implicit).
 void aero_rigid_step(double state[13], const double force_world[3], const double torque_body[3],

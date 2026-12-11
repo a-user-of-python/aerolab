@@ -274,6 +274,20 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
         if (iz == nz - 1) face_solid[2][1] = true;
     }
 
+    // Mesh bounding box (expanded): local-source forcing is suppressed
+    // inside it. Forcing cells that surround/overlap the body injects
+    // momentum directly into the boundary layer and produced absurd
+    // forces (Cd > 20 even with finite-rate relaxation); a fan/jet must
+    // develop outside the body and impinge on it through the flow field.
+    Vec3 bb_mn = m->v[0], bb_mx = m->v[0];
+    for (auto& v : m->v) {
+        bb_mn.x = std::min(bb_mn.x, v.x); bb_mn.y = std::min(bb_mn.y, v.y); bb_mn.z = std::min(bb_mn.z, v.z);
+        bb_mx.x = std::max(bb_mx.x, v.x); bb_mx.y = std::max(bb_mx.y, v.y); bb_mx.z = std::max(bb_mx.z, v.z);
+    }
+    double bb_margin = 2.0 * dx_avg;
+    bb_mn = bb_mn - Vec3{bb_margin, bb_margin, bb_margin};
+    bb_mx = bb_mx + Vec3{bb_margin, bb_margin, bb_margin};
+
     // Local-source imposed velocity per cell (lattice units); flag array.
     std::vector<char> in_source(N, 0);
     std::vector<std::array<float, 3>> source_vel(N);
@@ -284,7 +298,9 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
         if (um > 0.15) u = u * (0.15 / um); // stability clamp, documented
         for (int iz = 0; iz < nz; iz++) for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
             Vec3 c = cell_center(ix, iy, iz);
-            if (norm(c - s.center) <= s.radius && !solid[idx(ix, iy, iz)]) {
+            bool in_body_box = c.x > bb_mn.x && c.x < bb_mx.x && c.y > bb_mn.y &&
+                               c.y < bb_mx.y && c.z > bb_mn.z && c.z < bb_mx.z;
+            if (norm(c - s.center) <= s.radius && !solid[idx(ix, iy, iz)] && !in_body_box) {
                 int id = idx(ix, iy, iz);
                 if (in_source[id]) { // overlapping sources: average velocities
                     source_vel[id] = {(source_vel[id][0] + (float)u.x) * 0.5f,
@@ -471,7 +487,17 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
                     if (u2 > local_max_u2) local_max_u2 = u2;
                     float* dst = fn + (size_t)id * 19;
                     if (in_source[id]) {
-                        float sux = source_vel[id][0], suy = source_vel[id][1], suz = source_vel[id][2];
+                        // Finite-rate fan model: relax the local velocity
+                        // toward the source target instead of resetting it
+                        // outright every step. An instant reset is an
+                        // infinite momentum source -- a jet overlapping the
+                        // body produced Cd > 160 in testing. Relaxation
+                        // (8%/step) lets a real jet develop while keeping
+                        // momentum injection finite and forces physical.
+                        const float k = 0.08f;
+                        float sux = ux + k * (source_vel[id][0] - ux);
+                        float suy = uy + k * (source_vel[id][1] - uy);
+                        float suz = uz + k * (source_vel[id][2] - uz);
                         float su2 = sux * sux + suy * suy + suz * suz;
                         for (int q = 0; q < 19; q++) {
                             float cu = CXF[q] * sux + CYF[q] * suy + CZF[q] * suz;

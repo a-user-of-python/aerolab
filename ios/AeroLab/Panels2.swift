@@ -115,11 +115,17 @@ struct SolverPanel: View {
 // MARK: - Results
 
 struct ResultsPanel: View {
+    // (stale banner inserted at top of body below)
     @EnvironmentObject var state: AppState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Results").font(.title2.weight(.bold))
+            if state.resultsStale {
+                Text("STALE — inputs changed since this run. These numbers do not describe the current configuration; run the solver again.")
+                    .foregroundStyle(.orange).font(.footnote.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let r = state.results {
                 Text(r.solverLabel).font(.headline)
                 if let warning = r.warning {
@@ -183,7 +189,7 @@ struct FlyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Will It Fly?").font(.title2.weight(.bold))
-            NoteText(text: "Screening check at the current Environment speed and density: lift (toward +Y, up) against weight (toward -Y), thrust against drag. It is not a flight clearance.")
+            NoteText(text: "Screening check at the current EFFECTIVE wind speed (environment + sources + placement) and density: lift (toward +Y, up) against weight (toward -Y), thrust against drag. It is not a flight clearance.")
             NumField(label: "Mass", value: $state.flyInputs.massKg, unit: "kg")
             NumField(label: "Wing area", value: $state.flyInputs.wingArea, unit: "m²")
             NumField(label: "Thrust available", value: $state.flyInputs.thrustN, unit: "N")
@@ -206,7 +212,17 @@ struct FlyPanel: View {
                 }
             }
             NumField(label: "Manual Cl", value: $state.flyInputs.manualCl)
+                .disabled(state.flyInputs.useResultCoefficients && state.results != nil)
             NumField(label: "Manual Cd", value: $state.flyInputs.manualCd)
+                .disabled(state.flyInputs.useResultCoefficients && state.results != nil)
+            if state.flyInputs.useResultCoefficients && state.resultsStale {
+                Text("The solver result supplying Cl/Cd is STALE (inputs changed since that run).")
+                    .foregroundStyle(.orange).font(.footnote)
+            }
+            if state.flyStale {
+                Text("STALE — inputs changed since this check. Run it again.")
+                    .foregroundStyle(.orange).font(.footnote.weight(.semibold))
+            }
             Button {
                 state.runFlyCheck()
             } label: {

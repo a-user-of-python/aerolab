@@ -61,7 +61,7 @@ stays responsive; cancel terminates the worker.
 - **Solvers UI**: Level 1 fundamentals; Level 2 panel method, VLM,
   Prandtl lifting-line, NACA section + boundary layer, drag buildup;
   Level 3 LBM with grid presets. Every result card is labelled with solver
-  and assumptions. AoA sweep (VLM) with hand-plotted canvas chart,
+  and assumptions. AoA sweep (core aero_sweep at current effective wind) with hand-plotted canvas chart,
   will-it-fly assessment, CSV export, project save/load (localStorage +
   JSON file, mesh embedded base64 up to ~6 MB), SI/imperial toggle,
   learn explainers.
@@ -77,8 +77,10 @@ stays responsive; cancel terminates the worker.
 - **LBM field layout**: `field_out` is indexed `((z*ny)+y)*nx+x`, 4 floats
   per cell (u,v,w,p), domain box centred on the mesh centroid — verified
   against `core/src/lbm.cpp`. Worth pinning in `aerocore.h` too.
-- Airflow sources: the global source defines the freestream for Level 1/2.
-  Local sources only act in LBM (labelled in the UI).
+- Airflow sources: the first global source is the freestream; additional
+  global/local sources superpose at the model centre with displayed spatial
+  weights for Level 1/2/sweeps/fly, and act spatially in LBM. Input changes
+  mark results/sweeps/fly/fields stale.
 
 ## Limitations
 
@@ -88,7 +90,7 @@ stays responsive; cancel terminates the worker.
   result card, and in Learn, and points to VLM for lift. Panel output is for surface
   Cp / bluff-body pressure (sphere Cp_min ≈ −1.29).
 - VLM/lifting-line are inviscid/linear: no separation or stall. VLM span efficiency
-  e is clamped ≤ 1 in the core.
+  e comes from wake energy and is below 1 by construction.
 - `aero_lbm` viscosity argument is **dynamic viscosity mu (Pa·s)** (`isa[3]`), not
   kinematic nu = mu/rho — the web wrapper/worker/test pass `mu`.
 - Single-threaded WASM on GitHub Pages (see Threads above); fine LBM grids
@@ -102,5 +104,5 @@ stays responsive; cancel terminates the worker.
 `node web/test_node.mjs` — extracts the inline scripts, syntax-checks them,
 unit-tests the pure helpers, tests core marshalling against a mock module,
 and, when `docs/aerocore.js` is built, runs the real core (ISA, samples,
-panel honest limits (|Cl| small on wing, Cp range, sphere Cp_min ≈ −1.29), LBM smoke (mu, finite force/diag/field), VLM (e ≤ 1), section, fly). Exit 2 means page logic
+panel honest limits (|Cl| small on wing, Cp range, sphere Cp_min ≈ −1.29), LBM smoke (mu, finite force/diag/field), VLM (e ≤ 1), section, fly, and v1.1 direction sensitivity: effective wind toward/away/cross/down/far, VLM lift flip/refusal, core sweep series differing by direction, Level 1 V-squared/rho scaling). Exit 2 means page logic
 passed but the core was not built in that environment.

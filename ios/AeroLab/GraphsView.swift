@@ -7,7 +7,7 @@ struct GraphsPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Graphs").font(.title2.weight(.bold))
-            NoteText(text: "Sweeps call the real vortex-lattice and NACA section solvers for every point — nothing is interpolated from a stored table. AoA sweep: −5° to 15° at the current speed; Cd = induced + section profile drag. Speed sweep: 5–60 m/s at the current AoA.")
+            NoteText(text: "Sweeps are computed by the core (aero_sweep) at the CURRENT effective wind — environment + airflow sources + placement. AoA sweep rotates the current wind −9°…+11° and plots absolute effective AoA; speed sweep scales it 5–60 m/s keeping direction. Aim a source away and the curves shift/flip. Cd = induced + section profile drag.")
             Button {
                 state.runSweeps()
             } label: {
@@ -17,6 +17,10 @@ struct GraphsPanel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(state.isRunning)
+            if state.sweepsStale {
+                Text("STALE — inputs changed since these sweeps were run. Run sweeps again.")
+                    .foregroundStyle(.orange).font(.footnote.weight(.semibold))
+            }
             if !state.sweepStatus.isEmpty {
                 Text(state.sweepStatus).font(.footnote)
                     .fixedSize(horizontal: false, vertical: true)

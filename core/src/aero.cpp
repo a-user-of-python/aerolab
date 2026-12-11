@@ -275,7 +275,7 @@ extern "C" int aero_panel(int h, double vx, double vy, double vz, double rho, do
     int n = (int)panels.size();
     std::vector<double> rhs(n), sigma(n, 0);
     for (int i = 0; i < n; i++) rhs[i] = -dot(panels[i].n, vinf);
-    if (n <= 1800) {
+    if (n <= 2600) {
         // Direct dense solve.
         std::vector<double> A((size_t)n * n);
         parallel_for(n, [&](int i0, int i1) {
@@ -291,10 +291,20 @@ extern "C" int aero_panel(int h, double vx, double vy, double vz, double rho, do
         std::vector<double> b = rhs;
         if (!solve_dense(A, b, sigma, n)) { set_error("panel: singular influence matrix"); return 2; }
     } else {
-        // Restarted GMRES, matrix-free. Far panels use a point-source
-        // approximation (distance > 6 panel radii); near panels exact.
+        // Restarted GMRES, matrix-free, Jacobi-preconditioned. Far panels
+        // use a point-source approximation (distance > 6 panel radii);
+        // near panels exact. Thin bodies at non-headwind directions are
+        // ill-conditioned: the old unpreconditioned m=40 GMRES silently
+        // returned garbage Cp (residual ~9) as success. Preconditioning +
+        // a larger Krylov space + the residual gate below fix that.
         std::vector<double> panel_radius(n);
         for (int j = 0; j < n; j++) panel_radius[j] = std::sqrt(panels[j].area / kPi);
+        std::vector<double> jacobi(n, 1.0);
+        for (int i = 0; i < n; i++) {
+            double d = 0.5 + dot(panels[i].n, source_panel_velocity(panels[i], panels[i].c));
+            jacobi[i] = std::fabs(d) > 1e-12 ? 1.0 / d : 1.0;
+        }
+        for (int i = 0; i < n; i++) rhs[i] *= jacobi[i];
         auto matvec = [&](const std::vector<double>& x, std::vector<double>& y) {
             parallel_for(n, [&](int i0, int i1) {
                 for (int i = i0; i < i1; i++) {
@@ -313,17 +323,17 @@ extern "C" int aero_panel(int h, double vx, double vy, double vz, double rho, do
                         }
                         sum += aij * x[j];
                     }
-                    y[i] = sum;
+                    y[i] = sum * jacobi[i];
                 }
             });
         };
-        const int m = 40;
+        const int m = 80;
         double rhs_norm = 0;
         for (double v : rhs) rhs_norm += v * v;
         rhs_norm = std::sqrt(rhs_norm);
         bool converged = false;
         std::vector<double> r(n), y(n);
-        for (int restart = 0; restart < 25 && !converged; restart++) {
+        for (int restart = 0; restart < 80 && !converged; restart++) {
             matvec(sigma, y);
             double beta = 0;
             for (int i = 0; i < n; i++) { r[i] = rhs[i] - y[i]; beta += r[i] * r[i]; }
@@ -393,6 +403,21 @@ extern "C" int aero_panel(int h, double vx, double vy, double vz, double rho, do
         }
     });
     for (double r : panel_res) max_residual = std::max(max_residual, r);
+    if (max_residual > 0.05) {
+        set_error("panel: boundary-condition residual too large; mesh too thin/degenerate for the panel method at this wind direction");
+        return 2;
+    }
+    {
+        double cp_min = 0;
+        for (double c : panel_cp) cp_min = std::min(cp_min, c);
+        if (cp_min < -25.0) {
+            // Edge singularity: e.g. flow normal to a thin wing. Potential
+            // flow is singular at the sharp edge and the real flow is fully
+            // separated; printing these numbers would be fabrication.
+            set_error("panel: Cp singularity (flow normal to a thin/sharp-edged body); panel method not valid here, use Level 3 LBM");
+            return 2;
+        }
+    }
     for (int i = 0; i < n; i++) {
         Vec3 f = panels[i].n * (-panel_cp[i] * q * panels[i].area);
         F += f;
@@ -436,17 +461,28 @@ Vec3 vortex_semi_infinite(const Vec3& S, const Vec3& dir, const Vec3& P, double 
 
 struct VlmResult {
     double Cl = 0, Cdi = 0, e = 0, downwash_deg = 0, root_bending = 0, area = 0, AR = 0;
+    Vec3 force{};
     std::vector<double> spanwise_cl;
 };
 
+// Wind axes: drag along wind, lift perpendicular in the +Y sense, side = rest.
+void wind_axes(const Vec3& wind, Vec3& drag_dir, Vec3& lift_dir, Vec3& side_dir) {
+    drag_dir = normalized(wind);
+    if (norm(drag_dir) == 0) drag_dir = {1, 0, 0};
+    Vec3 up{0, 1, 0};
+    if (std::fabs(dot(up, drag_dir)) > 0.95) up = {0, 0, 1};
+    lift_dir = normalized(up - drag_dir * dot(up, drag_dir));
+    side_dir = cross(lift_dir, drag_dir);
+}
+
 bool vlm_solve(double span, double root_chord, double tip_chord, double sweep_deg,
-               double dihedral_deg, double alpha_deg, double speed, double rho,
+               double dihedral_deg, const Vec3& vinf_in, double rho,
                int n_span, int n_chord, VlmResult& res) {
+    double speed = norm(vinf_in);
     if (span <= 0 || root_chord <= 0 || tip_chord <= 0 || speed <= 0 || rho <= 0) return false;
     n_span = std::max(2, std::min(n_span, 120));
     n_chord = std::max(1, std::min(n_chord, 24));
-    double alpha = deg2rad(alpha_deg);
-    Vec3 vinf{speed * std::cos(alpha), speed * std::sin(alpha), 0};
+    Vec3 vinf = vinf_in;
     Vec3 wake_dir = normalized(vinf);
     auto chord_at = [&](double z) {
         double f = std::fabs(z) / (span * 0.5);
@@ -496,13 +532,30 @@ bool vlm_solve(double span, double root_chord, double tip_chord, double sweep_de
     double q = 0.5 * rho * speed * speed;
     Vec3 F{};
     std::vector<double> strip_G(n_span, 0); // conventional circulation magnitude (-sum gamma)
+    std::vector<double> strip_lift(n_span, 0);
+    Vec3 drag_dir, lift_dir, side_dir;
+    wind_axes(vinf, drag_dir, lift_dir, side_dir);
     for (int j = 0; j < np; j++) {
         Vec3 bound = panels[j].B - panels[j].A;
-        F += cross(vinf, bound * gamma[j]) * rho; // Kutta-Joukowski
+        Vec3 mid = (panels[j].A + panels[j].B) * 0.5;
+        // Local velocity at the bound vortex: freestream + induced from every
+        // horseshoe. This is what makes the drag component (induced drag)
+        // and side force real instead of identically zero/perpendicular.
+        Vec3 vloc = vinf;
+        for (int k = 0; k < np; k++) vloc += induced(panels[k], mid, gamma[k]);
+        Vec3 fj = cross(vloc, bound * gamma[j]) * rho; // Kutta-Joukowski
+        F += fj;
+        strip_lift[panels[j].strip] += dot(fj, lift_dir);
         strip_G[panels[j].strip] -= gamma[j];
     }
-    Vec3 lift_dir{-std::sin(alpha), std::cos(alpha), 0};
-    res.Cl = dot(F, lift_dir) / (q * area);
+    res.force = F;
+    // Near-vertical wind: "lift perpendicular to wind in +Y sense" is
+    // degenerate, so report the vertical force coefficient Fy/(qS)
+    // (normal force) instead of a meaningless projection.
+    if (std::fabs(vinf.y) > std::fabs(vinf.x) && std::fabs(vinf.y) > std::fabs(vinf.z))
+        res.Cl = F.y / (q * area);
+    else
+        res.Cl = dot(F, lift_dir) / (q * area);
     res.area = area;
     res.AR = span * span / area;
     // Trefftz-plane induced drag: trailing filaments at strip edges with
@@ -525,14 +578,39 @@ bool vlm_solve(double span, double root_chord, double tip_chord, double sweep_de
         w_weighted += strip_G[s] * (0.5 * w_trefftz);
         g_sum += strip_G[s];
     }
-    res.Cdi = Di / (q * area);
-    res.e = (res.Cdi > 1e-12) ? res.Cl * res.Cl / (kPi * res.AR * res.Cdi) : 0;
-    if (res.e > 1.0) res.e = 1.0; // discrete Trefftz sum can exceed 1 slightly
+    (void)Di; // Trefftz midpoint sum retained for downwash only: as an
+    // induced-drag estimate it runs ~2-3% low (e > 1, unphysical). Use the
+    // wake-energy (Fourier) form instead: fit the strip circulation to
+    // G(theta) = 2*b*V*sum A_n sin(n theta), then
+    // Cdi = pi*AR*sum n*A_n^2, e = A_1^2 / sum n*A_n^2 (<= 1 by construction).
+    {
+        int nt = std::min(n_span, 20);
+        std::vector<double> AtA((size_t)nt * nt, 0), Atb(nt, 0);
+        for (int si = 0; si < n_span; si++) {
+            double theta = std::acos(std::max(-1.0, std::min(1.0, -2.0 * zc[si] / span)));
+            double basis[20];
+            for (int nn = 0; nn < nt; nn++) basis[nn] = 2.0 * span * speed * std::sin((nn + 1) * theta);
+            for (int a = 0; a < nt; a++) {
+                Atb[a] += basis[a] * strip_G[si];
+                for (int b = 0; b < nt; b++) AtA[(size_t)a * nt + b] += basis[a] * basis[b];
+            }
+        }
+        std::vector<double> Acoef;
+        if (solve_dense(AtA, Atb, Acoef, nt) && !Acoef.empty()) {
+            double sum_nA2 = 0;
+            for (int nn = 0; nn < nt; nn++) sum_nA2 += (nn + 1) * Acoef[nn] * Acoef[nn];
+            res.Cdi = kPi * res.AR * sum_nA2;
+            res.e = sum_nA2 > 1e-18 ? Acoef[0] * Acoef[0] / sum_nA2 : 0;
+        } else {
+            res.Cdi = std::max(0.0, dot(F, drag_dir) / (q * area));
+            res.e = (res.Cdi > 1e-12) ? res.Cl * res.Cl / (kPi * res.AR * res.Cdi) : 0;
+        }
+    }
     res.downwash_deg = (g_sum != 0) ? rad2deg(std::atan2(w_weighted / g_sum, speed)) : 0;
     res.spanwise_cl.assign(n_span, 0);
     double bend_left = 0, bend_right = 0;
     for (int s = 0; s < n_span; s++) {
-        double lift_strip = rho * speed * strip_G[s] * dz;
+        double lift_strip = strip_lift[s];
         res.spanwise_cl[s] = lift_strip / (q * chord_at(zc[s]) * dz);
         if (zc[s] < 0) bend_left += lift_strip * std::fabs(zc[s]);
         else bend_right += lift_strip * std::fabs(zc[s]);
@@ -540,19 +618,42 @@ bool vlm_solve(double span, double root_chord, double tip_chord, double sweep_de
     res.root_bending = std::max(bend_left, bend_right);
     return true;
 }
+// Arbitrary-wind VLM. Reversed flow (vx<0) is solved in mirrored
+// coordinates (x'=-x, z'=-z) where the original trailing edge is the
+// leading edge and the quarter/three-quarter-chord Kutta discretization
+// is again at the correct edge; force/Cl are mapped back. Solving the
+// unmirrored discretization in reversed flow gave the wrong lift sign
+// (Cl +0.595 instead of negative, measured in validation).
+bool vlm_solve_wind(double span, double root_chord, double tip_chord, double sweep_deg,
+                    double dihedral_deg, const Vec3& vinf, double rho,
+                    int n_span, int n_chord, VlmResult& res) {
+    if (vinf.x >= 0)
+        return vlm_solve(span, root_chord, tip_chord, sweep_deg, dihedral_deg,
+                         vinf, rho, n_span, n_chord, res);
+    double sweep2 = rad2deg(std::atan(-std::tan(deg2rad(sweep_deg))
+                                      - (tip_chord - root_chord) / (span * 0.5)));
+    Vec3 vinf2{-vinf.x, vinf.y, -vinf.z};
+    if (!vlm_solve(span, root_chord, tip_chord, sweep2, dihedral_deg,
+                   vinf2, rho, n_span, n_chord, res)) return false;
+    res.force = {-res.force.x, res.force.y, -res.force.z};
+    double speed = norm(vinf);
+    double q = 0.5 * rho * speed * speed;
+    Vec3 drag_dir, lift_dir, side_dir;
+    wind_axes(vinf, drag_dir, lift_dir, side_dir);
+    if (std::fabs(vinf.y) > std::fabs(vinf.x) && std::fabs(vinf.y) > std::fabs(vinf.z))
+        res.Cl = res.force.y / (q * res.area);
+    else
+        res.Cl = dot(res.force, lift_dir) / (q * res.area);
+    // Spanwise strips map z -> -z (reverse order); lift sign follows Cl.
+    std::reverse(res.spanwise_cl.begin(), res.spanwise_cl.end());
+    return true;
+}
 } // namespace
 
-extern "C" int aero_vlm(double span, double root_chord, double tip_chord, double sweep_deg,
-                        double dihedral_deg, double alpha_deg, double speed, double rho,
-                        double cd_profile, int n_span, int n_chord, double* spanwise_cl,
-                        double out[10]) {
-    VlmResult r, r2;
-    if (!vlm_solve(span, root_chord, tip_chord, sweep_deg, dihedral_deg, alpha_deg, speed, rho,
-                   n_span, n_chord, r)) { set_error("vlm: bad inputs or singular system"); return 1; }
-    double cl_alpha = 0;
-    if (vlm_solve(span, root_chord, tip_chord, sweep_deg, dihedral_deg, alpha_deg + 0.5, speed,
-                  rho, n_span, n_chord, r2))
-        cl_alpha = (r2.Cl - r.Cl) / deg2rad(0.5);
+namespace {
+int vlm_fill(const VlmResult& r, double cl_alpha, double speed, double rho,
+             double cd_profile, int n_span, double* spanwise_cl, double out[10],
+             double* force) {
     double q = 0.5 * rho * speed * speed;
     double cd_total = r.Cdi + cd_profile;
     out[0] = r.Cl;
@@ -565,9 +666,145 @@ extern "C" int aero_vlm(double span, double root_chord, double tip_chord, double
     out[7] = r.downwash_deg;
     out[8] = cl_alpha;
     out[9] = r.AR;
+    if (force) { force[0] = r.force.x; force[1] = r.force.y; force[2] = r.force.z; }
     if (spanwise_cl) {
         size_t count = std::min(r.spanwise_cl.size(), (size_t)std::max(n_span, 0));
         for (size_t i = 0; i < count; i++) spanwise_cl[i] = r.spanwise_cl[i];
+    }
+    return 0;
+}
+Vec3 rotate_z(const Vec3& v, double deg) {
+    double a = deg2rad(deg), c = std::cos(a), sn = std::sin(a);
+    return {v.x * c - v.y * sn, v.x * sn + v.y * c, v.z};
+}
+} // namespace
+
+extern "C" int aero_vlm_wind(double span, double root_chord, double tip_chord, double sweep_deg,
+                             double dihedral_deg, double vx, double vy, double vz, double rho,
+                             double cd_profile, int n_span, int n_chord, double* spanwise_cl,
+                             double out[10], double force[3]) {
+    Vec3 vinf{vx, vy, vz};
+    double speed = norm(vinf);
+    if (speed > 0 && std::fabs(vz) / speed > 0.866) {
+        // Wake aligned with the span: horseshoe system is singular.
+        set_error("vlm: wind nearly along the span (crosswind); vortex-lattice not valid, use panel/LBM");
+        return 2;
+    }
+    VlmResult r, r2;
+    if (!vlm_solve_wind(span, root_chord, tip_chord, sweep_deg, dihedral_deg, vinf, rho,
+                        n_span, n_chord, r)) { set_error("vlm: bad inputs or singular system"); return 1; }
+    if (!std::isfinite(r.Cl) || std::fabs(r.Cl) > 8.0) {
+        set_error("vlm: solution outside linear validity (near-singular wake geometry)");
+        return 2;
+    }
+    double cl_alpha = 0;
+    // dCl/dalpha: rotate the wind vector about the span axis by +0.5 deg.
+    if (vlm_solve_wind(span, root_chord, tip_chord, sweep_deg, dihedral_deg, rotate_z(vinf, 0.5), rho,
+                       n_span, n_chord, r2))
+        cl_alpha = (r2.Cl - r.Cl) / deg2rad(0.5);
+    return vlm_fill(r, cl_alpha, speed, rho, cd_profile, n_span, spanwise_cl, out, force);
+}
+
+extern "C" int aero_vlm(double span, double root_chord, double tip_chord, double sweep_deg,
+                        double dihedral_deg, double alpha_deg, double speed, double rho,
+                        double cd_profile, int n_span, int n_chord, double* spanwise_cl,
+                        double out[10]) {
+    double a = deg2rad(alpha_deg);
+    return aero_vlm_wind(span, root_chord, tip_chord, sweep_deg, dihedral_deg,
+                         speed * std::cos(a), speed * std::sin(a), 0, rho, cd_profile,
+                         n_span, n_chord, spanwise_cl, out, nullptr);
+}
+
+extern "C" void aero_effective_wind(const double env_wind[3], const double* sources,
+                                    int n_sources, const double centroid[3],
+                                    double out_wind[3], double* weights_out) {
+    Vec3 w{env_wind[0], env_wind[1], env_wind[2]};
+    Vec3 c{centroid[0], centroid[1], centroid[2]};
+    for (int i = 0; i < n_sources; i++) {
+        const double* s = sources + i * 8;
+        Vec3 center{s[0], s[1], s[2]};
+        Vec3 dir = normalized(Vec3{s[3], s[4], s[5]});
+        double speed = s[6], radius = s[7];
+        double weight = 0;
+        if (norm(dir) > 0 && speed > 0) {
+            if (radius <= 0) weight = 1.0;
+            else {
+                double d = norm(c - center);
+                if (d <= radius) weight = 1.0;
+                else {
+                    double t = (d - radius) / radius;
+                    weight = std::exp(-t * t);
+                }
+            }
+            w += dir * (speed * weight);
+        }
+        if (weights_out) weights_out[i] = weight;
+    }
+    out_wind[0] = w.x; out_wind[1] = w.y; out_wind[2] = w.z;
+}
+
+extern "C" void aero_wind_angles(const double wind[3], double out[6]) {
+    Vec3 v{wind[0], wind[1], wind[2]};
+    double speed = norm(v);
+    double alpha = rad2deg(std::atan2(v.y, v.x));
+    double beta = speed > 0 ? rad2deg(std::asin(std::max(-1.0, std::min(1.0, v.z / speed)))) : 0;
+    double flags = 0;
+    if (v.x < 0) flags += 1;
+    if (std::fabs(alpha) > 15) flags += 2;
+    if (std::fabs(beta) > 30) flags += 4;
+    if (speed < 0.1) flags += 8;
+    out[0] = speed;
+    out[1] = alpha;
+    out[2] = beta;
+    out[3] = std::sqrt(v.x * v.x + v.y * v.y);
+    out[4] = flags;
+    out[5] = speed * speed;
+}
+
+extern "C" int aero_sweep(const double wing[6], const char* naca4, double rho, double mu,
+                          const double base_wind[3], int mode, const double* xs, int n,
+                          double* out) {
+    if (!wing || !xs || !out || n <= 0 || rho <= 0) { set_error("sweep: bad inputs"); return 1; }
+    Vec3 base{base_wind[0], base_wind[1], base_wind[2]};
+    double mean_chord = 0.5 * (wing[1] + wing[2]);
+    for (int i = 0; i < n; i++) {
+        Vec3 wind;
+        if (mode == 0) wind = rotate_z(base, xs[i]);           // AoA offset
+        else {
+            Vec3 dir = normalized(base);
+            if (norm(dir) == 0) dir = {1, 0, 0};
+            wind = dir * xs[i];                                 // speed along base direction
+        }
+        double speed = norm(wind);
+        double o[10] = {0}, force[3] = {0};
+        int rc = aero_vlm_wind(wing[0], wing[1], wing[2], wing[3], wing[4],
+                               wind.x, wind.y, wind.z, rho, wing[5], 24, 6,
+                               nullptr, o, force);
+        double* dst = out + i * 7;
+        if (rc != 0 || speed <= 0) {
+            dst[0] = xs[i];
+            dst[1] = dst[2] = dst[3] = dst[4] = dst[5] = NAN; // invalid point, UIs must skip + label
+            dst[6] = 0.5 * rho * speed * speed;
+            continue;
+        }
+        // Section profile drag replaces the flat cd_profile guess only when
+        // the section solve is in its valid (attached, from-ahead) range.
+        double cd = o[2];
+        double wa[6]; double warr[3] = {wind.x, wind.y, wind.z}; aero_wind_angles(warr, wa);
+        if (naca4 && wa[4] == 0) {
+            double re = mu > 0 ? rho * speed * mean_chord / mu : 0;
+            double sec[10];
+            if (aero_section(naca4, wa[1], re, sec) == 0) cd = o[1] + sec[1];
+        }
+        double q = 0.5 * rho * speed * speed;
+        double area = wing[0] * mean_chord;
+        dst[0] = xs[i];
+        dst[1] = o[0];
+        dst[2] = cd;
+        dst[3] = cd > 1e-9 ? o[0] / cd : 0;
+        dst[4] = o[3];
+        dst[5] = q * area * cd;
+        dst[6] = q;
     }
     return 0;
 }
@@ -852,9 +1089,9 @@ extern "C" void aero_fly(const double in[12], double out[12]) {
     out[6] = drag;
     out[7] = drag; // thrust required for level flight at this speed
     out[8] = drag * speed / eff;
-    out[9] = (cd > 0) ? cl / cd : 0;
+    out[9] = (cd > 0 && cl > 0) ? cl / cd : 0;
     out[10] = (cl > 0) ? rad2deg(std::atan2(cd, cl)) : 90.0;
-    out[11] = (out[9] > 0) ? speed / std::sqrt(1.0 + out[9] * out[9]) : speed;
+    out[11] = (out[9] > 0) ? speed / std::sqrt(1.0 + out[9] * out[9]) : 0;
     // Verdict, in priority order.
     bool have_stability = mac > 0 && np > 0;
     bool have_thrust = thrust > 0;

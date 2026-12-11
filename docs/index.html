@@ -111,10 +111,13 @@ progress{width:100%;height:20px}
   </div>
   <div id="envInfo" class="mono"></div>
   <h3>Airflow sources</h3>
-  <p class="small">The first <b>global</b> source sets the freestream for the Level 1/2 solvers.
-  <b>Local</b> sources (jets/fans at a position, radius &gt; 0) act in the Level 3 LBM solver,
-  where all sources interact. Direction is where the air flows <i>toward</i>, in object axes
-  (x aft, y up, z lateral) before AoA/β rotation of the global source.</p>
+  <p class="small">The first <b>global</b> source is the freestream (its speed mirrors Airspeed;
+  AoA/β rotate its direction). Every additional global source adds at full weight everywhere.
+  <b>Local</b> jets/fans add with a spatial weight at the model centre (1 inside their radius,
+  falling off with distance; shown per source). <b>Every</b> solver, sweep, graph and the fly
+  check use that effective wind; Level 3 LBM additionally resolves local sources spatially.
+  Aim a source away or reverse it and the results change. Direction is where air flows
+  <i>toward</i> (+x aft, +y up, +z lateral): dir (-1,0,0) is reversed flow.</p>
   <div id="sourceList"></div>
   <button id="addSource" class="secondary">+ Add source</button>
 </section>
@@ -188,21 +191,22 @@ progress{width:100%;height:20px}
 </section>
 
 <section aria-label="Angle of attack sweep">
-  <h2>AoA sweep (VLM)</h2>
+  <h2>AoA sweep (core aero_sweep)</h2>
   <div class="row3">
-    <div><label for="sweepMin">α min (°)</label><input id="sweepMin" type="number" step="any" value="-4"></div>
-    <div><label for="sweepMax">α max (°)</label><input id="sweepMax" type="number" step="any" value="16"></div>
+    <div><label for="sweepMin">α offset min (°)</label><input id="sweepMin" type="number" step="any" value="-4"></div>
+    <div><label for="sweepMax">α offset max (°)</label><input id="sweepMax" type="number" step="any" value="16"></div>
     <div><label for="sweepN">Points</label><input id="sweepN" type="number" step="1" value="21"></div>
   </div>
   <button id="runSweep">Run sweep</button>
   <canvas id="sweepCanvas" width="800" height="400" aria-label="Chart of lift and drag coefficients versus angle of attack"></canvas>
-  <div id="sweepInfo" class="small">Uses the VLM wing parameters on the left. Linear method — no stall model; treat high-α points with suspicion.</div>
+  <div id="sweepInfo" class="small">Rotates the CURRENT effective wind by the offsets above and plots absolute effective α. Computed by the core sweep path. Linear method — no stall model; invalid/refused points are omitted and counted.</div>
 </section>
 </div>
 
 <div id="rightCol">
 <section aria-label="Results">
   <h2>Results</h2>
+  <div id="resultsStale" class="small" role="status"></div>
   <div id="results"><p class="small">No solver has run yet. Results appear here, labelled by solver.</p></div>
   <button id="exportCsv" class="secondary">Export results + sweep as CSV</button>
   <button id="clearResults" class="secondary">Clear</button>
@@ -223,6 +227,7 @@ progress{width:100%;height:20px}
     <div><label for="flyEta">Prop efficiency (0–1)</label><input id="flyEta" type="number" step="any" value="0.8"></div>
   </div>
   <button id="runFly">Assess</button>
+  <div id="flyStale" class="small" role="status"></div>
   <div id="flyOut" aria-live="polite"></div>
 </section>
 
@@ -262,8 +267,9 @@ progress{width:100%;height:20px}
   streamlined body near zero (d'Alembert's paradox). LBM includes viscosity and a wake, so
   it reports more drag — and more grid error.</p></details>
   <details><summary>Multiple airflow sources</summary>
-  <p>Local sources model fans/jets blowing at part of the model. Only the LBM solver sees them
-  interact with the freestream and each other; Level 1/2 use the global source alone, and say so.</p></details>
+  <p>Local sources model fans/jets blowing at part of the model. Level 1/2, sweeps and the fly
+  check superpose each source at the model centre with its spatial weight; LBM resolves the
+  spatial interaction in the flow field. Reversing or aiming away a source changes every result.</p></details>
   <details><summary>Honest limits</summary>
   <p>Imported meshes should be watertight for panel/LBM forces to be meaningful — the mesh
   report flags boundary/non-manifold edges. Units of imported files are assumed to be metres.
@@ -387,7 +393,11 @@ function wrapCore(M){
     dragBuildup:cw("aero_drag_buildup","number",[...Array(8).fill("number"),"number"]),
     lbm:cw("aero_lbm","number",["number","number","number","number","number","number","number",
       "number","number","number","number","number","number","number","number","number","number","number","number","number"]),
-    fly:cw("aero_fly",null,["number","number"])
+    fly:cw("aero_fly",null,["number","number"]),
+    effectiveWind:cw("aero_effective_wind",null,Array(6).fill("number")),
+    windAngles:cw("aero_wind_angles",null,["number","number"]),
+    vlmWind:cw("aero_vlm_wind","number",[...Array(11).fill("number"),"number","number","number","number"]),
+    sweep:cw("aero_sweep","number",["number","string","number","number","number","number","number","number","number"])
   };
   function allocDoubles(n){ const p=M._malloc(n*8); if(!p) throw new Error("core out of memory"); return p; }
   function readDoubles(p,n){ return Array.from(M.HEAPF64.subarray(p/8,p/8+n)); }
@@ -427,6 +437,40 @@ function wrapCore(M){
         const rc=F.vlm(span,root,tip,sweep,dih,alpha,V,rho,cd0,nSpan,nChord,sp,p);
         return {rc, out:read(), spanwiseCl:Array.from(M.HEAPF64.subarray(sp/8,sp/8+nSpan))};
       }); } finally{ M._free(sp); } },
+    effectiveWind(envWind,sources,centroid){
+      const n=Math.floor(sources.length/8);
+      const sp=M._malloc(Math.max(8,n*64)), wp=M._malloc(Math.max(8,n*8));
+      try{ M.HEAPF64.set(sources.subarray(0,n*8),sp/8);
+        return withDoubles(9,(p,read)=>{
+          M.HEAPF64.set(envWind,p/8); M.HEAPF64.set(centroid,p/8+3);
+          F.effectiveWind(p,sp,n,p+24,p+48,wp);
+          const v=read();
+          return {wind:v.slice(6,9),
+                  weights:Array.from(M.HEAPF64.subarray(wp/8,wp/8+n))};
+        });
+      } finally{ M._free(sp); M._free(wp); } },
+    windAngles(wind){
+      return withDoubles(9,(p,read)=>{
+        M.HEAPF64.set(wind,p/8); F.windAngles(p,p+24); return read().slice(3,9); }); },
+    vlmWind(span,root,tip,sweep,dih,wind,rho,cd0,nSpan,nChord){
+      const sp=M._malloc(Math.max(8,nSpan*8));
+      try{ return withDoubles(13,(p,read)=>{
+        const rc=F.vlmWind(span,root,tip,sweep,dih,wind[0],wind[1],wind[2],rho,cd0,
+          nSpan,nChord,sp,p,p+80);
+        const v=read();
+        return {rc,out:v.slice(0,10),force:v.slice(10,13),
+          spanwiseCl:Array.from(M.HEAPF64.subarray(sp/8,sp/8+nSpan))};
+      }); } finally{ M._free(sp); } },
+    sweep(wing,naca,rho,mu,baseWind,mode,xs){
+      const n=xs.length;
+      return withDoubles(6+3+n+n*7,(p,read)=>{
+        M.HEAPF64.set(wing,p/8); M.HEAPF64.set(baseWind,p/8+6);
+        M.HEAPF64.set(xs,p/8+9);
+        const rc=F.sweep(p,naca,rho,mu,p+48,mode,p+72,n,p+72+n*8);
+        const v=read(), rows=[];
+        for(let i=0;i<n;i++) rows.push(v.slice(9+n+i*7,9+n+(i+1)*7));
+        return {rc,rows};
+      }); },
     liftingLine(span,root,tip,alpha,cla){
       return withDoubles(6,(p,read)=>({rc:F.liftingLine(span,root,tip,alpha,cla,p),out:read()})); },
     section(naca,alpha,re){
@@ -470,7 +514,8 @@ if(typeof globalThis!=="undefined") globalThis.AeroLabWrapCore=wrapCore;
 const $=id=>document.getElementById(id);
 const S={ core:null, handle:-1, mesh:null, stats:null, meshName:"", meshBytes:null,
   meshFormat:null, sample:null, cpTri:null, cpLabel:"", field:null, fieldMeta:null,
-  forceVec:null, windVec:[1,0,0], results:[], sweep:[], units:"si",
+  forceVec:null, forceWind:null, cpMeta:null, windVec:[1,0,0], results:[], sweep:[], units:"si",
+  stale:{results:false,sweep:false,fly:false,field:false,force:false},
   sources:[{name:"Freestream",kind:"global",speed:30,dir:[1,0,0],center:[0,0,0],radius:0}],
   cam:{az:-0.7,el:0.45,dist:8,target:[0,0,0]}, lbmWorker:null };
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -483,6 +528,51 @@ function uLabel(kind){ return Pure.unitLabel[S.units][kind]; }
 function conv(kind,vSI){ return S.units==="imp"?vSI/Pure.unitFactor[kind]:vSI; }
 function fmtU(kind,vSI,d){ return Pure.fmt(conv(kind,vSI),d)+" "+uLabel(kind); }
 function fmtP(pa){ return S.units==="imp"?Pure.fmt(pa/6894.757)+" psi":Pure.fmt(pa)+" Pa"; }
+function updateStaleUI(){
+  const anyResult=S.results.some(r=>r.stale);
+  $("resultsStale").textContent=anyResult?
+    "⚠ STALE result(s) below — inputs changed since they were run. They do not describe the current configuration.":"";
+  $("resultsStale").style.color="#ffb74d";
+  document.querySelectorAll("#results .result").forEach(el=>{
+    const rec=S.results[+el.dataset.idx];
+    el.style.opacity=rec&&rec.stale?"0.55":"1";
+    const tag=el.querySelector(".staleTag");
+    if(tag) tag.textContent=rec&&rec.stale?"STALE — inputs changed since this run":"";
+  });
+  $("flyStale").textContent=S.stale.fly&&$("flyOut").innerHTML?
+    "⚠ STALE — inputs changed since this check. Run Assess again.":"";
+  $("flyStale").style.color="#ffb74d";
+  if(S.stale.sweep&&S.sweep.length&&$("sweepInfo").dataset.fresh)
+    $("sweepInfo").textContent="⚠ STALE — inputs changed since this sweep. Run sweep again. "+$("sweepInfo").dataset.fresh;
+}
+function markStale(scope){
+  scope=scope||{results:true,sweep:true,fly:true,field:true,force:true};
+  if(scope.results){ S.stale.results=true;
+    for(const r of S.results) if(r.title!=="Will it fly?") r.stale=true; }
+  if(scope.sweep) S.stale.sweep=true;
+  if(scope.fly){ S.stale.fly=true;
+    for(const r of S.results) if(r.title==="Will it fly?") r.stale=true; }
+  if(scope.field) S.stale.field=true;
+  if(scope.force) S.stale.force=true;
+  updateStaleUI(); updateLegend(); buildLines(); draw();
+}
+function clearOutputs(){
+  S.results=[]; S.sweep=[]; S.cpTri=null; S.cpLabel=""; S.cpMeta=null;
+  S.field=null; S.fieldMeta=null; S.forceVec=null; S.forceWind=null;
+  S.stale={results:false,sweep:false,fly:false,field:false,force:false};
+  $("results").innerHTML='<p class="small">No solver has run yet. Results appear here, labelled by solver.</p>';
+  $("flyOut").innerHTML=""; $("sweepInfo").dataset.fresh="";
+  $("sweepInfo").textContent="Rotates the CURRENT effective wind by the offsets above and plots absolute effective α. Computed by the core sweep path.";
+  drawSweep(); updateStaleUI();
+}
+function windWarning(e){
+  const f=Math.round(e.flags||0), out=[];
+  if(f&1) out.push("flow is REVERSED (from behind, vx<0)");
+  if(f&2) out.push("|effective AoA| > 15° — outside the linear attached-flow range");
+  if(f&4) out.push("|sideslip| > 30° — strong crosswind");
+  if(f&8) out.push("effective wind speed is near zero");
+  return out.length?"⚠ Validity: "+out.join("; ")+". Linear solvers are labelled/refuse where they cannot represent this.":"";
+}
 
 function setCoreStatus(ok,msg){
   $("coreStatus").textContent=msg;
@@ -510,31 +600,45 @@ async function loadCore(){
 }
 
 /* ---------- environment / derived inputs ---------- */
+function sourceRecord(src){
+  const m=Math.hypot(...src.dir);
+  const d=m>1e-12?src.dir.map(x=>x/m):[0,0,0];
+  return [src.center[0],src.center[1],src.center[2],d[0],d[1],d[2],
+          src.speed,src.kind==="global"?0:Math.max(src.radius,0.01)];
+}
 function env(){
   const alt=si("altitude"), isa=S.core?S.core.isa(alt):null;
-  const g=S.sources.find(s=>s.kind==="global")||S.sources[0];
-  const V=g?g.speed:si("speed");
-  const wind=Pure.windVector(V,num("aoa"),num("beta"));
-  // rotate global source base direction: sources store dir; if not +x, apply same
-  // AoA/beta rotation to it via wind of unit speed then blend by using dir directly
-  // when user edited it away from +x.
-  let w=wind;
-  if(g && (Math.abs(g.dir[0]-1)>1e-9||Math.abs(g.dir[1])>1e-9||Math.abs(g.dir[2])>1e-9)){
+  const firstGlobalIdx=S.sources.findIndex(x=>x.kind==="global");
+  const g=firstGlobalIdx>=0?S.sources[firstGlobalIdx]:null;
+  let baseWind;
+  if(g){
+    const m=Math.hypot(...g.dir)||1, u=g.dir.map(x=>x/m);
     const a=num("aoa")*Math.PI/180,b=num("beta")*Math.PI/180;
-    const d=g.dir, m=Math.hypot(...d)||1, u=d.map(x=>x/m);
-    // rotate about z by +a (nose up => wind gains +y), then about y by -b (wind gains +z)
     let r=[u[0]*Math.cos(a)-u[1]*Math.sin(a),u[0]*Math.sin(a)+u[1]*Math.cos(a),u[2]];
     r=[r[0]*Math.cos(b)+r[2]*Math.sin(b),r[1],-r[0]*Math.sin(b)+r[2]*Math.cos(b)];
-    w=r.map(x=>x*V);
+    baseWind=r.map(x=>x*g.speed);
+  } else baseWind=Pure.windVector(si("speed"),num("aoa"),num("beta"));
+  const centroid=S.stats?[S.stats[8],S.stats[9],S.stats[10]]:[0,0,0];
+  const extraIdx=S.sources.map((x,i)=>i).filter(i=>i!==firstGlobalIdx);
+  const records=new Float64Array(extraIdx.flatMap(i=>sourceRecord(S.sources[i])));
+  let wind=baseWind, weights=S.sources.map(()=>0);
+  if(firstGlobalIdx>=0) weights[firstGlobalIdx]=1;
+  let angles=[Math.hypot(...wind),num("aoa"),num("beta"),Math.hypot(wind[0],wind[1]),0,0];
+  if(S.core){
+    const eff=S.core.effectiveWind(baseWind,records,centroid);
+    wind=eff.wind;
+    extraIdx.forEach((srcIdx,k)=>{weights[srcIdx]=eff.weights[k]||0;});
+    angles=S.core.windAngles(wind);
   }
   let refArea=si("refArea"), refLen=si("refLen");
   if(S.stats){
     const dx=S.stats[3]-S.stats[0],dy=S.stats[4]-S.stats[1],dz=S.stats[5]-S.stats[2];
-    if(!(refArea>0)) refArea=Math.max(1e-9,dx*dz); // planform x*z footprint (x aft, z span)
+    if(!(refArea>0)) refArea=Math.max(1e-9,dx*dz);
     if(!(refLen>0)) refLen=Math.max(1e-9,dx);
   }
   return {alt,isa,rho:isa?isa[0]:0,mu:isa?isa[3]:0,sound:isa?isa[4]:0,
-          pInf:isa?isa[2]:0,V,wind:w,refArea,refLen};
+          pInf:isa?isa[2]:0,V:angles[0],wind,baseWind,weights,centroid,
+          alphaEff:angles[1],betaEff:angles[2],flags:angles[4],refArea,refLen};
 }
 function refreshEnv(){
   if(!S.core){ $("envInfo").textContent=""; return; }
@@ -542,8 +646,17 @@ function refreshEnv(){
   $("envInfo").textContent=
     `ISA @ ${fmtU("length",e.alt)}: ρ=${Pure.fmt(e.rho)} kg/m³, T=${Pure.fmt(e.isa[1])} K, `+
     `p=${fmtP(e.pInf)}, a=${fmtU("speed",e.sound)}\n`+
-    `q=${fmtP(q)}, M=${Pure.fmt(e.V/e.sound)}, S_ref=${fmtU("area",e.refArea)}, L_ref=${fmtU("length",e.refLen)}`;
-  S.windVec=e.wind; draw();
+    `Effective wind (${e.wind.map(x=>Pure.fmt(conv("speed",x),3)).join(", ")}) ${uLabel("speed")}: `+
+    `|V|=${fmtU("speed",e.V)}, α_eff=${Pure.fmt(e.alphaEff)}°, β_eff=${Pure.fmt(e.betaEff)}°\n`+
+    `q=${fmtP(q)}, M=${Pure.fmt(e.sound?e.V/e.sound:0)}, S_ref=${fmtU("area",e.refArea)}, L_ref=${fmtU("length",e.refLen)}`+
+    (windWarning(e)?"\n"+windWarning(e):"");
+  document.querySelectorAll("[data-weight]").forEach(el=>{
+    const i=+el.dataset.weight, w=e.weights[i]||0;
+    el.textContent="Weight at model: "+Pure.fmt(w,3)+
+      (i===S.sources.findIndex(x=>x.kind==="global")?" (freestream)":
+       w<0.01?" (too far away / no effect)":"");
+  });
+  S.windVec=e.wind; buildLines(); draw();
 }
 
 /* ---------- sources UI ---------- */
@@ -554,16 +667,17 @@ function renderSources(){
     d.innerHTML=`<div class="row"><div><label>Name</label>
       <input data-k="name" value="${esc(s.name)}"></div>
       <div><label>Kind</label><select data-k="kind">
-        <option value="global" ${s.kind==="global"?"selected":""}>Global (freestream)</option>
-        <option value="local" ${s.kind==="local"?"selected":""}>Local jet/fan (LBM)</option></select></div></div>
+        <option value="global" ${s.kind==="global"?"selected":""}>Global</option>
+        <option value="local" ${s.kind==="local"?"selected":""}>Local jet/fan</option></select></div></div>
+      <div class="small" data-weight="${i}"></div>
       <div class="row3">
       <div><label>Speed (${uLabel("speed")})</label><input data-k="speed" type="number" step="any" value="${conv("speed",s.speed)}"></div>
-      <div><label>Radius (${uLabel("length")}, local)</label><input data-k="radius" type="number" step="any" value="${conv("length",s.radius)}"></div>
+      <div><label>Radius (${uLabel("length")}, local)</label><input data-k="radius" type="number" step="any" value="${conv("length",s.radius)}" ${s.kind==="global"?"disabled":""}></div>
       <div><label>&nbsp;</label><button class="danger" data-act="del">Remove</button></div></div>
       <div class="row3">${["dir x","dir y","dir z"].map((L,k)=>
         `<div><label>${L}</label><input data-k="dir${k}" type="number" step="any" value="${s.dir[k]}"></div>`).join("")}</div>
       <div class="row3">${["center x","center y","center z"].map((L,k)=>
-        `<div><label>${L} (${uLabel("length")})</label><input data-k="c${k}" type="number" step="any" value="${conv("length",s.center[k])}"></div>`).join("")}</div>`;
+        `<div><label>${L} (${uLabel("length")})</label><input data-k="c${k}" type="number" step="any" value="${conv("length",s.center[k])}" ${s.kind==="global"?"disabled":""}></div>`).join("")}</div>`;
     d.addEventListener("input",ev=>{
       const k=ev.target.dataset.k; if(!k) return; const v=ev.target.value;
       if(k==="name") s.name=v;
@@ -572,12 +686,14 @@ function renderSources(){
       else if(k==="radius") s.radius=parseFloat(v)*(S.units==="imp"?Pure.unitFactor.length:1)||0;
       else if(k.startsWith("dir")) s.dir[+k[3]]=parseFloat(v)||0;
       else if(k.startsWith("c")) s.center[+k[1]]=(parseFloat(v)||0)*(S.units==="imp"?Pure.unitFactor.length:1);
-      if(i===0&&k==="speed") setSI("speed",s.speed);
+      if(s.kind==="global"&&S.sources.findIndex(x=>x.kind==="global")===i&&k==="speed")
+        setSI("speed",s.speed);
+      if(k!=="name") markStale();
       refreshEnv();
     });
     d.querySelector("[data-act=del]").onclick=()=>{
       if(S.sources.length<=1){ alert("Keep at least one airflow source."); return; }
-      S.sources.splice(i,1); renderSources(); refreshEnv(); };
+      S.sources.splice(i,1); renderSources(); markStale(); refreshEnv(); };
     host.appendChild(d);
   });
 }
@@ -588,17 +704,22 @@ function adoptMesh(handle,name){
   if(S.handle>=0&&S.handle!==handle) S.core.meshFree(S.handle);
   S.handle=handle; S.meshName=name;
   S.mesh=S.core.meshData(handle); S.stats=S.core.meshStats(handle);
-  S.cpTri=null; S.field=null; S.forceVec=null;
+  clearOutputs();
   const st=S.stats, size=[st[3]-st[0],st[4]-st[1],st[5]-st[2]];
   S.cam.target=[st[8],st[9],st[10]];
   S.cam.dist=Math.max(...size,0.1)*2.4;
+  renderMeshInfo();
+  uploadMesh(); refreshEnv(); updateLegend();
+}
+function renderMeshInfo(){
+  if(!S.mesh||!S.stats) return;
+  const st=S.stats, size=[st[3]-st[0],st[4]-st[1],st[5]-st[2]];
   $("meshInfo").textContent=
-    `${name}\n${S.mesh.vc.toLocaleString()} vertices · ${S.mesh.tc.toLocaleString()} triangles\n`+
+    `${S.meshName}\n${S.mesh.vc.toLocaleString()} vertices · ${S.mesh.tc.toLocaleString()} triangles\n`+
     `size ${size.map(x=>fmtU("length",x)).join(" × ")}\n`+
     `surface area ${fmtU("area",st[6])}`+(st[7]?`, volume ${Pure.fmt(st[7])} m³`:", volume n/a (open mesh)")+`\n`+
     `components ${st[11]}, degenerate ${st[12]}, non-manifold edges ${st[13]}, boundary edges ${st[14]}\n`+
     (st[15]?"Watertight ✓":"⚠ Not watertight — panel/LBM forces may be unreliable.");
-  uploadMesh(); refreshEnv(); updateLegend();
 }
 async function loadSample(){
   if(!S.core) return;
@@ -663,9 +784,10 @@ const IDENT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
 
 function vertexColors(){
   const vc=S.mesh.vc, cols=new Float32Array(vc*3), mode=$("colorMode").value;
-  if(!S.cpTri||mode==="none"){ for(let i=0;i<vc;i++){cols[i*3]=0.55;cols[i*3+1]=0.62;cols[i*3+2]=0.70;}
-    return {cols,min:0,max:0,label:"plain shading"}; }
-  const e=env(), q=0.5*e.rho*e.V*e.V;
+  if(!S.cpTri||mode==="none"||S.stale.field){ for(let i=0;i<vc;i++){cols[i*3]=0.55;cols[i*3+1]=0.62;cols[i*3+2]=0.70;}
+    return {cols,min:0,max:0,label:S.cpTri&&S.stale.field&&mode!=="none"?
+      "STALE colour field hidden — inputs changed since that run":"plain shading"}; }
+  const e=S.cpMeta||env(), q=0.5*e.rho*e.V*e.V;
   let tri=new Float64Array(S.cpTri.length), label="";
   if(mode==="cp"){ tri.set(S.cpTri); label="Cp — "+S.cpLabel; }
   else if(mode==="pressure"){ for(let i=0;i<tri.length;i++) tri[i]=e.pInf+S.cpTri[i]*q;
@@ -738,17 +860,17 @@ function buildLines(){
   for(const s of S.sources) if(s.kind==="local")
     arrow(pts,s.center,s.dir,size*0.5,[0.30,0.95,0.95]);
   // force vectors
-  if(S.forceVec&&$("showForces").checked){
-    const f=S.forceVec, ld=Pure.liftDrag(f,S.windVec);
+  if(S.forceVec&&!S.stale.force&&$("showForces").checked){
+    const f=S.forceVec, ld=Pure.liftDrag(f,S.forceWind||S.windVec);
     const scale=size*0.9/Math.max(Math.hypot(...f),1e-9);
     arrow(pts,c,ld.liftDir,Math.abs(ld.lift)*scale*(ld.lift<0?-1:1),[0.45,1,0.45]);
     arrow(pts,c,ld.dragDir,Math.abs(ld.drag)*scale*(ld.drag<0?-1:1),[1,0.35,0.35]);
     arrow(pts,c,f,Math.hypot(...f)*scale,[1,1,1]);
   }
   // streamlines from LBM field
-  if(S.field&&S.fieldMeta&&$("showStream").checked){
-    const {nx,ny,nz,dom,centroid}=S.fieldMeta, e=env();
-    const wd2=e.wind.map(x=>x/(Math.hypot(...e.wind)||1));
+  if(S.field&&S.fieldMeta&&!S.stale.field&&$("showStream").checked){
+    const {nx,ny,nz,dom,centroid,wind}=S.fieldMeta;
+    const wd2=(wind||S.windVec).map(x=>x/(Math.hypot(...(wind||S.windVec))||1));
     const up=Math.abs(wd2[1])<0.9?[0,1,0]:[0,0,1];
     let side=[wd2[1]*up[2]-wd2[2]*up[1],wd2[2]*up[0]-wd2[0]*up[2],wd2[0]*up[1]-wd2[1]*up[0]];
     const sm=Math.hypot(...side)||1; side=side.map(x=>x/sm);
@@ -874,17 +996,27 @@ function updateLegend(){
 <script>
 "use strict";
 /* ---------- results + solvers ---------- */
+function windRows(e){
+  return [["Effective wind (x,y,z)",e.wind.map(x=>Pure.fmt(conv("speed",x),3)).join(", ")+" "+uLabel("speed")],
+    ["Effective speed / α / β",`${fmtU("speed",e.V)} / ${Pure.fmt(e.alphaEff)}° / ${Pure.fmt(e.betaEff)}°`],
+    ["Source weights at model",S.sources.map((src,i)=>src.name+"="+Pure.fmt(e.weights[i]||0,3)).join(", ")]];
+}
+function configFingerprint(){
+  const ids=["altitude","speed","aoa","beta","refArea","refLen","vlmSpan","vlmRoot","vlmTip",
+    "vlmSweep","vlmDihedral","vlmCd0","naca","sectionRe","lbmPreset","lbmSteps","lbmDomain"];
+  return JSON.stringify([S.meshName,ids.map(id=>$(id).value),S.sources]);
+}
 function addResult(title,tags,rows,note){
   const host=$("results");
   if(S.results.length===0) host.innerHTML="";
-  const rec={title,tags,rows,note:note||"",time:new Date().toISOString()};
+  const rec={title,tags,rows,note:note||"",time:new Date().toISOString(),stale:false};
   S.results.push(rec);
-  const d=document.createElement("div"); d.className="result";
-  d.innerHTML=`<h3>${esc(title)}</h3>`+
+  const d=document.createElement("div"); d.className="result"; d.dataset.idx=S.results.length-1;
+  d.innerHTML=`<h3>${esc(title)}</h3><div class="staleTag" style="color:#ffb74d;font-weight:600"></div>`+
     tags.map(t=>`<span class="tag">${esc(t)}</span>`).join("")+
     `<table>${rows.map(r=>`<tr><td>${esc(r[0])}</td><td class="v">${esc(r[1])}</td></tr>`).join("")}</table>`+
     (note?`<p class="small">${esc(note)}</p>`:"");
-  host.prepend(d);
+  host.prepend(d); updateStaleUI();
   return rec;
 }
 function needMesh(){ if(S.handle<0){ alert("Load a model or sample first."); return false; } return true; }
@@ -904,27 +1036,32 @@ function solveBasic(){
   const e=env();
   // cd/cl unknown at L1: pass 0 and report only q/Re/Mach honestly
   const out=S.core.basic(e.rho,e.V,e.mu,e.sound,e.refArea,e.refLen,0,0);
-  addResult("Fundamentals",["Level 1","ISA atmosphere","global source only"],[
+  addResult("Fundamentals",["Level 1","ISA atmosphere","effective wind (all sources)"],
+    windRows(e).concat([
     ["Dynamic pressure q",fmtP(out[0])],["Reynolds (L_ref)",Pure.fmt(out[1])],
-    ["Mach",Pure.fmt(out[2])],["Airspeed",fmtU("speed",e.V)],
+    ["Mach",Pure.fmt(out[2])],["Effective airspeed",fmtU("speed",e.V)],
     ["Density",Pure.fmt(e.rho)+" kg/m³"],["S_ref",fmtU("area",e.refArea)],
-    ["L_ref",fmtU("length",e.refLen)]],
+    ["L_ref",fmtU("length",e.refLen)]]),
+    (windWarning(e)?windWarning(e)+" ":"")+
     "Lift/drag need a Level 2/3 solver — Level 1 alone cannot produce them.");
 }
 function solvePanel(){
   if(!needMesh()) return;
   const e=env();
   const r=S.core.panel(S.handle,e.wind,e.rho,e.refArea,S.mesh.tc);
-  if(r.rc!==0){ addResult("Panel method failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
-  S.cpTri=r.cp; S.cpLabel="panel method"; S.forceVec=r.force;
-  const {rows}=forceRows(r.force,r.moment,e);
+  if(r.rc!==0){ addResult("Panel method refused/failed",["Level 2","effective wind"],
+    windRows(e).concat([["Error",S.core.lastError()||("code "+r.rc)]]),
+    "The panel solver refuses configurations it cannot represent (e.g. flow normal to a thin wing) instead of returning garbage. Try Level 3 LBM."); return; }
+  S.cpTri=r.cp; S.cpLabel="panel method"; S.cpMeta={rho:e.rho,pInf:e.pInf,V:e.V};
+  S.forceVec=r.force; S.forceWind=e.wind.slice(); S.stale.field=false; S.stale.force=false;
+  const {rows}=forceRows(r.force,r.moment,e); rows.unshift(...windRows(e));
   rows.push(["Panels used",Pure.fmt(r.diag[0],6)],["Cl (core)",Pure.fmt(r.diag[1])],
     ["Cd pressure (core)",Pure.fmt(r.diag[2])],["Solver residual",Pure.fmt(r.diag[3])]);
   addResult("3D panel method — "+S.meshName,
     ["Level 2","incompressible potential flow","inviscid: no skin friction/separation",
      "no wake / no Kutta condition: wing lift ≈ 0 by construction — use VLM for lift",
-     "global source only","α="+num("aoa")+"°"],rows,
-    "⚠ No wake/Kutta condition: panel Cl on a wing is ~0 (or slightly negative) by construction, "+
+     "effective wind (all sources)","α_eff="+Pure.fmt(e.alphaEff)+"°"],rows,
+    (windWarning(e)?windWarning(e)+" ":"")+"⚠ No wake/Kutta condition: panel Cl on a wing is ~0 (or slightly negative) by construction, "+
     "not a lift prediction — use VLM for wing lift. Cp distribution and bluff-body pressures are the "+
     "panel method's valid output. Pressure drag only; expect it to understate total drag vs LBM/drag-buildup.");
   uploadMesh(); buildLines(); draw();
@@ -933,52 +1070,66 @@ function vlmParams(){ return {span:si("vlmSpan"),root:si("vlmRoot"),tip:si("vlmT
   sweep:num("vlmSweep"),dih:num("vlmDihedral"),cd0:num("vlmCd0")}; }
 function solveVlm(){
   const e=env(), p=vlmParams();
-  const r=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,num("aoa"),e.V,e.rho,p.cd0,24,6);
-  if(r.rc!==0){ addResult("VLM failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  const r=S.core.vlmWind(p.span,p.root,p.tip,p.sweep,p.dih,e.wind,e.rho,p.cd0,24,6);
+  if(r.rc!==0){ addResult("VLM refused/failed",["Level 2","effective wind"],
+    windRows(e).concat([["Error",S.core.lastError()||("code "+r.rc)]]),
+    "VLM refuses configurations it cannot represent (e.g. wake along the span in pure crosswind) instead of returning headwind numbers. Try Level 3 LBM."); return; }
   const o=r.out, names=["Cl","Cdi (induced)","Cd total (est., incl. profile Cd₀)","Lift","Drag",
     "Span efficiency e","Root bending proxy","Downwash at wing (°)","Clα (per rad)","Aspect ratio"];
-  const rows=names.map((n,i)=>[n,(i===3||i===4)?fmtU("force",o[i]):Pure.fmt(o[i])]);
-  rows.push(["Spanwise cl (root→tip)",r.spanwiseCl.filter((_,i)=>i%3===0).map(x=>Pure.fmt(x,3)).join(", ")]);
-  addResult("Vortex-lattice wing",["Level 2","VLM","linear, attached flow","α="+num("aoa")+"°"],rows,
-    "Parametric wing from the VLM inputs, not the imported mesh.");
+  const rows=windRows(e).concat(names.map((n,i)=>[n,(i===3||i===4)?fmtU("force",o[i]):Pure.fmt(o[i])]));
+  rows.push(["Force vector (x,y,z)",r.force.map(x=>Pure.fmt(conv("force",x))).join(", ")+" "+uLabel("force")],
+    ["Spanwise cl (root→tip)",r.spanwiseCl.filter((_,i)=>i%3===0).map(x=>Pure.fmt(x,3)).join(", ")]);
+  S.forceVec=r.force; S.forceWind=e.wind.slice(); S.stale.force=false; buildLines(); draw();
+  addResult("Vortex-lattice wing",["Level 2","VLM","linear, attached flow","effective wind","α_eff="+Pure.fmt(e.alphaEff)+"°","β_eff="+Pure.fmt(e.betaEff)+"°"],rows,
+    (windWarning(e)?windWarning(e)+" ":"")+"Parametric wing from the VLM inputs, not the imported mesh.");
 }
 function solveLL(){
-  const p=vlmParams();
+  const e=env(), p=vlmParams();
+  if((Math.round(e.flags)&1)||Math.abs(e.betaEff)>60){
+    addResult("Lifting-line refused",["Level 2","effective wind"],windRows(e),
+      "Prandtl lifting-line assumes attached flow from ahead; it cannot represent reversed/pure-crosswind flow, so it refuses instead of returning headwind numbers. Use VLM (where valid) or Level 3 LBM."); return; }
   const sec=S.core.section($("naca").value.trim()||"0012",0,1e6);
   const cla=sec.rc===0?sec.out[4]:2*Math.PI;
-  const r=S.core.liftingLine(p.span,p.root,p.tip,num("aoa"),cla);
+  const r=S.core.liftingLine(p.span,p.root,p.tip,e.alphaEff,cla);
   if(r.rc!==0){ addResult("Lifting-line failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
   const names=["Cl","Cdi","Span efficiency e","Clα (per rad)","Induced angle αi (°)","Aspect ratio"];
-  addResult("Prandtl lifting-line",["Level 2","section Clα from NACA "+$("naca").value],
-    names.map((n,i)=>[n,Pure.fmt(r.out[i])]),"High-aspect-ratio, unswept assumption.");
+  addResult("Prandtl lifting-line",["Level 2","effective wind","α_eff="+Pure.fmt(e.alphaEff)+"°","section Clα from NACA "+$("naca").value],
+    windRows(e).concat(names.map((n,i)=>[n,Pure.fmt(r.out[i])])),
+    (windWarning(e)?windWarning(e)+" ":"")+"High-aspect-ratio, unswept assumption. Sideslip is labelled, not modelled by this 2D-span theory.");
 }
 function solveSection(){
   const e=env();
   let re=num("sectionRe");
   if(!(re>0)) re=e.rho*e.V*si("vlmRoot")/Math.max(e.mu,1e-12);
-  const r=S.core.section($("naca").value.trim(),num("aoa"),re);
+  if(Math.round(e.flags)&1){
+    addResult("Section analysis refused",["Level 2","effective wind"],windRows(e),
+      "Thin-airfoil/BL section theory assumes flow from the leading edge; reversed flow is refused instead of returning headwind numbers."); return; }
+  const r=S.core.section($("naca").value.trim(),e.alphaEff,re);
   if(r.rc!==0){ addResult("Section analysis failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
   const names=["cl","cd (est.)","cm (c/4)","Zero-lift α (°)","clα (per rad)","Transition x/c",
     "θ_TE/c","H_TE","Separation x/c (−1 = none)","Stall α est. (°)"];
   addResult("Airfoil section NACA "+$("naca").value,
-    ["Level 2","thin-airfoil + integral boundary layer","Re="+Pure.fmt(re),"α="+num("aoa")+"°"],
-    names.map((n,i)=>[n,Pure.fmt(r.out[i])]),
-    "2D section values; a finite wing will show lower Clα (see VLM/lifting-line).");
+    ["Level 2","thin-airfoil + integral boundary layer","effective wind","Re="+Pure.fmt(re),"α_eff="+Pure.fmt(e.alphaEff)+"°"],
+    windRows(e).concat(names.map((n,i)=>[n,Pure.fmt(r.out[i])])),
+    (windWarning(e)?windWarning(e)+" ":"")+"2D section values at effective AoA/Re; sideslip is labelled, not modelled. A finite wing will show lower Clα (see VLM/lifting-line).");
 }
 function solveDrag(){
   const e=env(), p=vlmParams();
   const q=0.5*e.rho*e.V*e.V;
   const re=e.rho*e.V*e.refLen/Math.max(e.mu,1e-12);
   const wet=S.stats?S.stats[6]:2*p.span*(p.root+p.tip)/2;
-  const vlm=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,num("aoa"),e.V,e.rho,p.cd0,16,4);
-  const cl=vlm.rc===0?vlm.out[0]:0, ar=vlm.rc===0?vlm.out[9]:0, eff=vlm.rc===0?vlm.out[5]:0.8;
+  const vlm=S.core.vlmWind(p.span,p.root,p.tip,p.sweep,p.dih,e.wind,e.rho,p.cd0,16,4);
+  if(vlm.rc!==0){ addResult("Drag buildup refused",["Level 2","effective wind"],
+    windRows(e).concat([["Error",S.core.lastError()||("code "+vlm.rc)]]),
+    "Drag buildup needs VLM Cl/AR/e at the current effective wind; when VLM refuses this configuration, no substitute coefficients are invented."); return; }
+  const cl=vlm.out[0], ar=vlm.out[9], eff=vlm.out[5];
   const r=S.core.dragBuildup(re,wet,e.refArea,1.2,cl,ar,eff,q);
   if(r.rc!==0){ addResult("Drag buildup failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
   const names=["Cf (skin friction)","Parasite Cd","Pressure Cd (est.)","Induced Cd","Total Cd","Friction drag"];
-  addResult("Drag buildup",["Level 2","flat-plate Cf + form factor 1.2","Cl/AR/e from VLM"],
-    names.map((n,i)=>[n,i===5?fmtU("force",r.out[i]):Pure.fmt(r.out[i])])
-      .concat([["Wetted area",fmtU("area",wet)],["Re (L_ref)",Pure.fmt(re)]]),
-    "Component-buildup estimate, not a flow solution.");
+  addResult("Drag buildup",["Level 2","effective wind","flat-plate Cf + form factor 1.2","Cl/AR/e from VLM at effective wind"],
+    windRows(e).concat(names.map((n,i)=>[n,i===5?fmtU("force",r.out[i]):Pure.fmt(r.out[i])]))
+      .concat([["Wetted area",fmtU("area",wet)],["Re (L_ref)",Pure.fmt(re)],["VLM Cl",Pure.fmt(cl)]]),
+    (windWarning(e)?windWarning(e)+" ":"")+"Component-buildup estimate, not a flow solution.");
 }
 /* LBM in a Web Worker (separate core instance; mesh recreated there) */
 const WORKER_SRC=`
@@ -1011,17 +1162,13 @@ onmessage=async ev=>{
   }catch(err){ postMessage({type:"error",message:String(err&&err.message||err)}); }
 };`;
 function lbmSourcesArray(e){
-  const arr=[];
-  for(const s of S.sources){
-    if(s.kind==="global"){
-      const m=Math.hypot(...e.wind)||1;
-      arr.push(0,0,0,e.wind[0]/m,e.wind[1]/m,e.wind[2]/m,e.V,0);
-    } else {
-      const m=Math.hypot(...s.dir)||1;
-      arr.push(s.center[0],s.center[1],s.center[2],
-        s.dir[0]/m,s.dir[1]/m,s.dir[2]/m,s.speed,Math.max(s.radius,0.01));
-    }
-  }
+  // Spatial records for LBM: freestream (first global, rotated by AoA/beta,
+  // or environment wind if none) once, plus every other source as placed.
+  // The effective-wind superposition is NOT also added (no double counting).
+  const arr=[], firstGlobal=S.sources.findIndex(x=>x.kind==="global");
+  const bm=Math.hypot(...e.baseWind);
+  if(bm>1e-12) arr.push(0,0,0,e.baseWind[0]/bm,e.baseWind[1]/bm,e.baseWind[2]/bm,bm,0);
+  S.sources.forEach((src,i)=>{ if(i!==firstGlobal) arr.push(...sourceRecord(src)); });
   return arr;
 }
 function solveLbm(){
@@ -1032,6 +1179,7 @@ function solveLbm(){
   const k=Math.max(1.5,num("lbmDomain"));
   const dom=[Math.max(size[0]*k,size[2]*1.2),Math.max(size[1]*k,size[2]*0.8),
              Math.max(size[2]*1.6,size[0]*k)];
+  const fingerprint=configFingerprint();
   const payload={type:"run",nx,ny,nz,dom,rho:e.rho,mu:e.mu,refArea:e.refArea,steps,
     sources:lbmSourcesArray(e),
     sample:S.sample, format:S.meshFormat,
@@ -1043,21 +1191,27 @@ function solveLbm(){
     prog.hidden=true; $("lbmCancel").disabled=true;
     if(r.rc!==0){ status.textContent="LBM failed: "+(S.core.lastError()||("code "+r.rc)); return; }
     S.cpTri=new Float64Array(r.cp); S.cpLabel="LBM D3Q19";
+    S.cpMeta={rho:e.rho,pInf:e.pInf,V:e.V};
     S.field=new Float32Array(r.field);
-    S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]]};
-    S.forceVec=r.force;
-    const {rows}=forceRows(r.force,r.moment,e), d=r.diag;
+    S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]],wind:e.wind.slice()};
+    S.forceVec=r.force; S.forceWind=e.wind.slice();
+    const changedDuringRun=configFingerprint()!==fingerprint;
+    S.stale.field=changedDuringRun; S.stale.force=changedDuringRun;
+    const {rows}=forceRows(r.force,r.moment,e), d=r.diag; rows.unshift(...windRows(e));
     rows.push(["Steps done",Pure.fmt(d[0],6)],["Residual",Pure.fmt(d[1])],
       ["Cd (core)",Pure.fmt(d[2])],["Cl (core)",Pure.fmt(d[3])],
       ["Max velocity",fmtU("speed",d[4])],["Diverged",d[5]?"YES — results invalid":"no"],
       ["Solid cells",Pure.fmt(d[6],7)],["Mean density",Pure.fmt(d[7])],
       ["Grid",`${nx}×${ny}×${nz}`],["Domain",dom.map(x=>fmtU("length",x)).join(" × ")],
-      ["Sources",S.sources.map(s=>s.name+" ("+s.kind+")").join(", ")]);
-    addResult("LBM CFD — "+S.meshName,
-      ["Level 3","D3Q19 lattice-Boltzmann","weakly compressible NS","all sources interact",
-       "α="+num("aoa")+"°",via],rows,
-      d[5]?"⚠ Solver reported divergence — do not trust these numbers.":
-      "Grid resolution limits accuracy; refine the grid and check convergence before quoting forces.");
+      ["Sources",S.sources.map((src,i)=>src.name+" ("+src.kind+", weight "+Pure.fmt(e.weights[i]||0,3)+")").join(", ")]);
+    const rec=addResult("LBM CFD — "+S.meshName,
+      ["Level 3","D3Q19 lattice-Boltzmann","weakly compressible NS","all sources interact spatially",
+       "α_eff="+Pure.fmt(e.alphaEff)+"°",via],rows,
+      (changedDuringRun?"⚠ STALE — inputs changed while LBM was running. ":"")+
+      (windWarning(e)?windWarning(e)+" ":"")+
+      (d[5]?"⚠ Solver reported divergence — do not trust these numbers.":
+      "Grid resolution limits accuracy; refine the grid and check convergence before quoting forces."));
+    if(changedDuringRun){ rec.stale=true; updateStaleUI(); }
     status.textContent="LBM done.";
     uploadMesh(); buildLines(); draw();
   };
@@ -1088,7 +1242,7 @@ function solveLbm(){
   }
 }
 function runLbmMain(p,finish){
-  const e=env();
+  const e=env(); // payload sources/rho/mu captured at Run; finish() labels staleness
   const r=S.core.lbm(S.handle,{nx:p.nx,ny:p.ny,nz:p.nz,dom:p.dom,rho:p.rho,mu:p.mu,
     refArea:p.refArea,steps:p.steps,tc:S.mesh.tc,sources:new Float64Array(p.sources),
     onProgress:frac=>{ $("lbmProgress").value=frac; return false; }});
@@ -1102,19 +1256,29 @@ function runLbmMain(p,finish){
 function runSweep(){
   const e=env(), p=vlmParams();
   const a0=num("sweepMin"), a1=num("sweepMax"), n=Math.max(2,Math.min(101,Math.round(num("sweepN"))));
-  S.sweep=[];
-  for(let i=0;i<n;i++){
-    const a=a0+(a1-a0)*i/(n-1);
-    const r=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,a,e.V,e.rho,p.cd0,24,6);
-    if(r.rc===0) S.sweep.push({alpha:a,cl:r.out[0],cdi:r.out[1],cd:r.out[2],
-      lift:r.out[3],drag:r.out[4],e:r.out[5]});
+  const xs=[]; for(let i=0;i<n;i++) xs.push(a0+(a1-a0)*i/(n-1));
+  const wing=[p.span,p.root,p.tip,p.sweep,p.dih,p.cd0];
+  const r=S.core.sweep(wing,$("naca").value.trim()||"2412",e.rho,e.mu,e.wind,0,xs);
+  S.sweep=[]; let omitted=0;
+  if(r.rc!==0){ $("sweepInfo").textContent="Sweep refused/failed: "+(S.core.lastError()||("code "+r.rc))+
+    " at effective wind α="+Pure.fmt(e.alphaEff)+"°, β="+Pure.fmt(e.betaEff)+"°."; drawSweep(); return; }
+  for(const row of r.rows){
+    const [offset,cl,cd,ld,lift,drag,q]=row;
+    if(![cl,cd,lift,drag].every(Number.isFinite)){ omitted++; continue; }
+    S.sweep.push({alpha:e.alphaEff+offset,offset,cl,cd,ld,lift,drag,q});
   }
-  drawSweep();
+  S.stale.sweep=false; drawSweep();
   if(S.sweep.length){
-    const best=S.sweep.reduce((b,s)=>s.cd>0&&s.cl/s.cd>(b?b.cl/b.cd:-1e9)?s:b,null);
-    $("sweepInfo").textContent=
-      `VLM sweep, ${S.sweep.length} points. Best L/D ≈ ${Pure.fmt(best.cl/best.cd)} at α=${Pure.fmt(best.alpha)}° `+
-      `(Cl=${Pure.fmt(best.cl)}, Cd=${Pure.fmt(best.cd)}). Linear method — no stall model.`;
+    const best=S.sweep.reduce((b,x)=>x.cd>0&&x.cl/x.cd>(b?b.cl/b.cd:-1e9)?x:b,null);
+    const txt=`Core aero_sweep at current effective wind (|V|=${fmtU("speed",e.V)}, α_eff=${Pure.fmt(e.alphaEff)}°, β_eff=${Pure.fmt(e.betaEff)}°): `+
+      `${S.sweep.length} points${omitted?`, ${omitted} refused/invalid omitted`:""}. `+
+      (best?`Best L/D ≈ ${Pure.fmt(best.cl/best.cd)} at α=${Pure.fmt(best.alpha)}° (Cl=${Pure.fmt(best.cl)}, Cd=${Pure.fmt(best.cd)}). `:"")+
+      `Aim/reverse a source and rerun — the curve shifts/flips. Linear method — no stall model.`+
+      (windWarning(e)?" "+windWarning(e):"");
+    $("sweepInfo").dataset.fresh=txt; $("sweepInfo").textContent=txt;
+  } else {
+    $("sweepInfo").dataset.fresh="";
+    $("sweepInfo").textContent=`Sweep produced no valid points (${omitted} refused/invalid) at α_eff=${Pure.fmt(e.alphaEff)}°, β_eff=${Pure.fmt(e.betaEff)}°. `+windWarning(e);
   }
 }
 function drawSweep(){
@@ -1167,11 +1331,16 @@ function runFly(){
     ["Thrust required",fmtU("force",o[7])],["Power required",Pure.fmt(o[8]/1000)+" kW"],
     ["Glide ratio",Pure.fmt(o[9])],["Glide angle",Pure.fmt(o[10])+"°"],
     ["Sink rate",fmtU("speed",o[11])]];
+  const allRows=windRows(e).concat(rows);
   $("flyOut").innerHTML=`<div class="result"><h3>Assessment</h3>
     <span class="tag">Level 1/2 energy + static stability check</span>
-    <table>${rows.map(r=>`<tr><td>${esc(r[0])}</td><td class="v">${esc(r[1])}</td></tr>`).join("")}</table>
-    <p class="small">A screening check from the Cl/Cd you entered — not a flight clearance.</p></div>`;
-  S.results.push({title:"Will it fly?",tags:["screening check"],rows,note:"",time:new Date().toISOString()});
+    <span class="tag">effective wind speed</span>
+    <table>${allRows.map(r=>`<tr><td>${esc(r[0])}</td><td class="v">${esc(r[1])}</td></tr>`).join("")}</table>
+    <p class="small">${esc((windWarning(e)?windWarning(e)+" ":"")+"A screening check at the current effective wind speed with the Cl/Cd you entered — not a flight clearance.")}</p></div>`;
+  S.stale.fly=false;
+  S.results.push({title:"Will it fly?",tags:["screening check","effective wind"],rows:allRows,
+    note:windWarning(e),time:new Date().toISOString(),stale:false});
+  updateStaleUI();
 }
 /* ---------- CSV / project ---------- */
 function download(name,text,type){
@@ -1180,11 +1349,18 @@ function download(name,text,type){
   a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
 }
 function exportCsv(){
+  const e=S.core?env():null;
   const rows=[["section","item","value","tags/notes"]];
-  for(const r of S.results){ for(const [k,v] of r.rows) rows.push([r.title,k,v,r.tags.join("; ")]);
+  if(e){ rows.push(["Current configuration","effective wind m/s",e.wind.join(", "),""],
+    ["Current configuration","effective speed/alpha/beta",[e.V,e.alphaEff,e.betaEff].join(", "),""],
+    ["Current configuration","source weights",S.sources.map((src,i)=>src.name+"="+ (e.weights[i]||0)).join("; "),""]); }
+  for(const r of S.results){
+    rows.push([r.title,"STALE",r.stale?"YES — inputs changed since run":"no",r.time]);
+    for(const [k,v] of r.rows) rows.push([r.title,k,v,r.tags.join("; ")]);
     if(r.note) rows.push([r.title,"note",r.note,""]); }
-  if(S.sweep.length){ rows.push(["AoA sweep (VLM)","alpha_deg","Cl","Cd_total_est","Cdi","lift_N","drag_N","e"]);
-    for(const s of S.sweep) rows.push(["AoA sweep (VLM)",s.alpha,s.cl,s.cd,s.cdi,s.lift,s.drag,s.e]); }
+  if(S.sweep.length){ rows.push(["AoA sweep (core aero_sweep)","STALE",S.stale.sweep?"YES — inputs changed since sweep":"no",""],
+      ["AoA sweep (core aero_sweep)","alpha_eff_deg","offset_deg","Cl","Cd","L/D","lift_N","drag_N","q_Pa"]);
+    for(const x of S.sweep) rows.push(["AoA sweep (core aero_sweep)",x.alpha,x.offset,x.cl,x.cd,x.ld,x.lift,x.drag,x.q]); }
   download("aerolab-results.csv",Pure.toCsv(rows),"text/csv");
 }
 const SETTING_IDS=["altitude","speed","aoa","beta","refArea","refLen","sampleKind","sampleScale",
@@ -1219,6 +1395,7 @@ async function applyProject(p){
     adoptMesh(S.core.meshLoad(p.meshFormat,bytes),p.meshName||"project mesh");
   } else if(p.sample){ S.sample=p.sample; $("sampleKind").value=p.sample.kind;
     setSI("sampleScale",p.sample.scale); await loadSample(); }
+  if(!p.meshBase64&&!p.sample) clearOutputs();
   refreshEnv(); updateLegend(); draw();
 }
 /* ---------- units ---------- */
@@ -1236,9 +1413,7 @@ function setUnits(u){
   renderSources(); refreshEnv(); updateLegend();
   if(S.stats) adoptMeshRefreshInfo();
 }
-function adoptMeshRefreshInfo(){ /* re-render mesh info in new units without reloading */
-  if(S.handle>=0){ const keep=S.cpTri; adoptMesh(S.handle,S.meshName); S.cpTri=keep; uploadMesh(); }
-}
+function adoptMeshRefreshInfo(){ renderMeshInfo(); uploadMesh(); }
 /* ---------- wiring ---------- */
 function init(){
   renderSources();
@@ -1247,12 +1422,30 @@ function init(){
   $("addSource").onclick=()=>{
     S.sources.push({name:"Jet "+S.sources.length,kind:"local",speed:15,
       dir:[1,0,0],center:[-1,0,0],radius:0.3});
-    renderSources(); buildLines(); draw(); };
+    renderSources(); markStale(); refreshEnv(); };
+  const envScope={results:true,sweep:true,fly:true,field:true,force:true};
+  const wingScope={results:true,sweep:true,field:false,force:true};
   for(const id of ["altitude","aoa","beta","refArea","refLen"])
-    $(id).addEventListener("input",refreshEnv);
+    $(id).addEventListener("input",()=>{ markStale(envScope); refreshEnv(); });
   $("speed").addEventListener("input",()=>{
     const g=S.sources.find(s=>s.kind==="global");
-    if(g){ g.speed=si("speed"); renderSources(); } refreshEnv(); });
+    if(g){ g.speed=si("speed"); renderSources(); }
+    markStale(envScope); refreshEnv(); });
+  for(const id of ["vlmSpan","vlmRoot","vlmTip","vlmSweep","vlmDihedral","vlmCd0","naca","sectionRe"])
+    $(id).addEventListener("input",()=>markStale(wingScope));
+  for(const id of ["lbmPreset","lbmSteps","lbmDomain"])
+    $(id).addEventListener("input",()=>markStale({results:true,field:true,force:true}));
+  for(const id of ["flyMass","flyArea","flyCl","flyCd","flyClMax","flyThrust","flyCg","flyMac","flyNp","flyEta"])
+    $(id).addEventListener("input",()=>markStale({fly:true}));
+  for(const id of ["sweepMin","sweepMax","sweepN"])
+    $(id).addEventListener("input",()=>markStale({sweep:true}));
+  let sampleTimer=null;
+  for(const id of ["sampleKind","sampleScale"])
+    $(id).addEventListener("input",()=>{
+      if(!S.sample) return; // controls for a future sample load; current mesh unaffected
+      clearTimeout(sampleTimer);
+      sampleTimer=setTimeout(()=>{ if(S.core&&si("sampleScale")>0) loadSample(); },350);
+    });
   const solvers={basic:solveBasic,panel:solvePanel,vlm:solveVlm,ll:solveLL,
     section:solveSection,drag:solveDrag,lbm:solveLbm};
   document.querySelectorAll("[data-solve]").forEach(b=>
@@ -1272,8 +1465,8 @@ function init(){
   $("runSweep").onclick=()=>{ try{runSweep();}catch(e){$("sweepInfo").textContent="Sweep failed: "+e.message;} };
   $("runFly").onclick=()=>{ try{runFly();}catch(e){$("flyOut").textContent="Failed: "+e.message;} };
   $("exportCsv").onclick=exportCsv;
-  $("clearResults").onclick=()=>{ S.results=[];
-    $("results").innerHTML='<p class="small">Cleared.</p>'; };
+  $("clearResults").onclick=()=>{ S.results=[]; S.stale.results=false;
+    $("results").innerHTML='<p class="small">Cleared.</p>'; updateStaleUI(); };
   $("units").onchange=e=>setUnits(e.target.value);
   $("saveLocal").onclick=()=>{ try{ localStorage.setItem("aerolab-project",
       JSON.stringify(projectJson())); $("projectInfo").textContent="Saved to browser storage."; }

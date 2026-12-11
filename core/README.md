@@ -58,14 +58,17 @@ and host tests. No UI dependencies, no filesystem access; threading via
   mesh triangles, Neumann boundary condition (Hess & Smith style,
   source-only variant). The triangular-panel influence is analytic:
   normal component from the signed solid angle, tangential components
-  from exact edge line integrals. Up to 1800 panels: dense Gaussian
-  elimination with partial pivoting. Above that: restarted GMRES,
-  matrix-free, with a point-source approximation for far panels
+  from exact edge line integrals. Up to 2600 panels: dense Gaussian
+  elimination with partial pivoting. Above that: Jacobi-preconditioned
+  restarted GMRES, matrix-free, with a point-source approximation for far panels
   (distance > 6 panel radii); meshes over 6000 triangles are first
   grid-clustered by centroid and normal bucket (area/centroid/normal
   preserved, equivalent equilateral panel shape) — clustering degrades
   Cp accuracy on thin bodies, so prefer meshes under ~6000 triangles.
   Matrix fill, matvecs, and velocity evaluation are multithreaded.
+  v1.1 adds hard quality gates: excessive boundary-condition residual or
+  singular Cp (for example flow normal to a thin wing) returns an error
+  instead of silently presenting garbage pressures.
   **Limitation (important): there is no wake or Kutta condition**, so pure
   potential flow around a closed wing gives near-zero lift at incidence —
   that is the correct answer for the model as posed, but it means panel
@@ -73,13 +76,25 @@ and host tests. No UI dependencies, no filesystem access; threading via
   lift; the panel method is validated for surface Cp and forces on
   non-lifting bodies (sphere Cp_min ≈ −1.25, cylinder Cp_min ≈ −3 in the
   validation suite) and for fuselage-style bodies.
-- **VLM** (`aero_vlm`): horseshoe vortices (bound segment at panel
+- **Effective wind** (`aero_effective_wind`, `aero_wind_angles`):
+  superposes freestream/environment wind and every airflow source at the
+  model centre (global full weight; local weight 1 inside radius, Gaussian
+  falloff outside), and reports speed/effective AoA/sideslip/validity flags.
+  This is the single wind definition consumed by Level 1/2, sweeps, graphs,
+  and fly checks in both UIs.
+- **VLM** (`aero_vlm`, `aero_vlm_wind`): horseshoe vortices (bound segment at panel
   quarter-chord, control point at three-quarter chord, trailing legs
-  aligned with the freestream). Forces by Kutta–Joukowski; induced drag
-  from a Trefftz-plane filament sum over the spanwise circulation;
-  spanwise cl, span efficiency, root-bending proxy (half-wing lift moment
-  about the root), mean downwash angle, and Cl_alpha by finite difference.
-  Incompressible, thin-wing assumptions; no stall modelling.
+  aligned with the freestream). The wind-vector form accepts reversed,
+  cross, and vertical flow, returns the full force vector, and refuses
+  singular pure-crosswind geometry. Forces by Kutta–Joukowski; induced drag
+  and span efficiency from wake-energy/Fourier circulation fit (e < 1 by
+  construction); spanwise cl, root-bending proxy, mean downwash angle, and
+  Cl_alpha by finite difference. Incompressible, thin-wing assumptions; no
+  stall modelling.
+- **Sweeps** (`aero_sweep`): the exact graph-data path for both UIs. Mode 0
+  rotates the current effective wind by AoA offsets; mode 1 scales it to
+  requested speeds while keeping direction. Invalid points are NaN markers
+  for UIs to omit/count.
 - **Lifting line** (`aero_lifting_line`): Prandtl Fourier collocation
   (odd harmonics), symmetric section (zero-lift angle 0), given section
   cl_alpha. Returns Cl, Cdi, e, Cl_alpha, mean induced angle, AR.
@@ -115,9 +130,12 @@ on voxelized solid, momentum-exchange force/moment).
   equilibrium on side faces — or slip walls on a side face the solid
   touches (so a span-filling cylinder behaves as a 2D tunnel section).
   Multiple global sources sum their inlet velocity vectors. A local
-  source imposes equilibrium at the source velocity inside its sphere
-  each step: a fan/momentum-source model that does not conserve mass
-  locally. All sources act in one field and interact through the solve.
+  source relaxes fluid velocity toward the source velocity at a finite
+  rate inside its sphere (density preserved), with forcing suppressed
+  inside the expanded mesh bounding box so an overlapping jet cannot act
+  as an infinite momentum source inside the body. It remains a
+  fan/momentum-source model that does not conserve mass locally. All
+  sources act in one field and interact through the solve.
 - Viscosity maps to tau via the lattice scaling; **tau is clamped to
   ≥ 0.51** for BGK stability. At high nominal Reynolds number on a coarse
   grid the clamp raises the effective viscosity (effective Re below

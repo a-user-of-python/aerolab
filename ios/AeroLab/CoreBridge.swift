@@ -126,6 +126,60 @@ enum Core {
         return (rc == 0, out, spanwise)
     }
 
+    // Effective wind at model centre: env wind + all sources (core superposition).
+    static func effectiveWind(envWind: Vec3, sources: [AirSource],
+                              centroid: Vec3) -> (wind: Vec3, weights: [Double]) {
+        var records: [Double] = []
+        for s in sources {
+            let d = s.direction
+            records += [s.center.x, s.center.y, s.center.z, d.x, d.y, d.z, s.speed, s.radius]
+        }
+        var out = [Double](repeating: 0, count: 3)
+        var weights = [Double](repeating: 0, count: sources.count)
+        let env = [envWind.x, envWind.y, envWind.z]
+        let cen = [centroid.x, centroid.y, centroid.z]
+        records.withUnsafeBufferPointer { rec in
+            weights.withUnsafeMutableBufferPointer { w in
+                aero_effective_wind(env, sources.isEmpty ? nil : rec.baseAddress,
+                                    Int32(sources.count), cen, &out,
+                                    sources.isEmpty ? nil : w.baseAddress)
+            }
+        }
+        return (Vec3(x: out[0], y: out[1], z: out[2]), weights)
+    }
+
+    // out: speed, alpha_eff deg, beta deg, in-plane speed, flags, speed^2
+    static func windAngles(_ wind: Vec3) -> [Double] {
+        var out = [Double](repeating: 0, count: 6)
+        aero_wind_angles([wind.x, wind.y, wind.z], &out)
+        return out
+    }
+
+    static func vlmWind(wing: WingParams, wind: Vec3,
+                        rho: Double) -> (ok: Bool, out: [Double], force: Vec3, spanwiseCl: [Double]) {
+        let nSpan = 24
+        var spanwise = [Double](repeating: 0, count: nSpan)
+        var out = [Double](repeating: 0, count: 10)
+        var force = [Double](repeating: 0, count: 3)
+        let rc = aero_vlm_wind(wing.span, wing.rootChord, wing.tipChord,
+                               wing.sweepDeg, wing.dihedralDeg,
+                               wind.x, wind.y, wind.z, rho,
+                               wing.cdProfile, Int32(nSpan), 6, &spanwise, &out, &force)
+        return (rc == 0, out, Vec3(x: force[0], y: force[1], z: force[2]), spanwise)
+    }
+
+    // Core sweep series (exact graph data). mode 0 = AoA offsets, 1 = speeds.
+    static func sweep(wing: WingParams, rho: Double, mu: Double, baseWind: Vec3,
+                      mode: Int32, xs: [Double]) -> [[Double]] {
+        let wingArr = [wing.span, wing.rootChord, wing.tipChord,
+                       wing.sweepDeg, wing.dihedralDeg, wing.cdProfile]
+        var out = [Double](repeating: 0, count: xs.count * 7)
+        let rc = aero_sweep(wingArr, wing.naca, rho, mu,
+                            [baseWind.x, baseWind.y, baseWind.z], mode, xs, Int32(xs.count), &out)
+        guard rc == 0 else { return [] }
+        return (0..<xs.count).map { Array(out[$0 * 7..<($0 + 1) * 7]) }
+    }
+
     // out: Cl, Cdi, e, Cl_alpha, alpha_i deg, AR
     static func liftingLine(wing: WingParams, alphaDeg: Double,
                             sectionClAlpha: Double) -> (ok: Bool, out: [Double]) {
@@ -221,18 +275,11 @@ extension Core {
     static func lbm(handle: Int32, preset: LBMGridPreset,
                     domain: Vec3, rho: Double, dynamicViscosityMu: Double,
                     refArea: Double, steps: Int,
-                    sources: [AirSource], globalWind: Vec3,
+                    records: [Double],
                     triangleCount: Int, wantField: Bool) -> LBMOutput {
         let (nx, ny, nz) = preset.dims
-        // Source records: cx,cy,cz, dirx,diry,dirz, speed, radius.
-        var records: [Double] = []
-        let gw = globalWind
-        records += [0, 0, 0, gw.unit.x, gw.unit.y, gw.unit.z, gw.length, 0]
-        for s in sources {
-            let d = s.direction
-            records += [s.center.x, s.center.y, s.center.z,
-                        d.x, d.y, d.z, s.speed, s.radius]
-        }
+        // Source records (cx,cy,cz, dirx,diry,dirz, speed, radius) are built
+        // by AppState in the body frame, placement rotation included.
         let nSources = Int32(records.count / 8)
 
         var force = [Double](repeating: 0, count: 3)

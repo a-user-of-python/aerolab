@@ -192,9 +192,31 @@ enum ColorMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Rotation matrix R = Rz * Ry * Rx (same order as the Metal model matrix),
+/// applied to a vector; inverse=true applies R^T (world -> body).
+func placementRotate(_ v: Vec3, rotationDeg: Vec3, inverse: Bool) -> Vec3 {
+    func rx(_ v: Vec3, _ d: Double) -> Vec3 {
+        let a = d * Double.pi / 180, c = cos(a), s = sin(a)
+        return Vec3(x: v.x, y: v.y * c - v.z * s, z: v.y * s + v.z * c)
+    }
+    func ry(_ v: Vec3, _ d: Double) -> Vec3 {
+        let a = d * Double.pi / 180, c = cos(a), s = sin(a)
+        return Vec3(x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c)
+    }
+    func rz(_ v: Vec3, _ d: Double) -> Vec3 {
+        let a = d * Double.pi / 180, c = cos(a), s = sin(a)
+        return Vec3(x: v.x * c - v.y * s, y: v.x * s + v.y * c, z: v.z)
+    }
+    if inverse {
+        return rx(ry(rz(v, -rotationDeg.z), -rotationDeg.y), -rotationDeg.x)
+    }
+    return rz(ry(rx(v, rotationDeg.x), rotationDeg.y), rotationDeg.z)
+}
+
 struct Placement: Codable, Equatable {
     var position: Vec3 = .zero
-    // Euler XYZ, visual placement only. X = roll (about the aft axis),
+    // Euler XYZ. Rotation/scale/position all feed the solvers (wind is
+    // rotated into the body frame; forces scale with area). X = roll,
     // Y = yaw (about the up axis), Z = pitch (about the span axis).
     var rotationDeg: Vec3 = .zero
     var scale: Double = 1.0

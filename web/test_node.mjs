@@ -187,5 +187,48 @@ check("section 2412 cl>0", sec.rc === 0 && sec.out[0] > 0.3,
 const fly = core.fly([600, 13, isa[0], 40, 0.5, 0.04, 1.4, 2500, 0.35, 1.3, 0.55, 0.8]);
 check("fly verdict sane", fly[0] >= 0 && fly[0] <= 5 && fly[2] > 5000,
   `verdict=${fly[0]} lift=${fly[1].toFixed(0)} weight=${fly[2].toFixed(0)}`);
+// --- v1.1 sensitivity: direction must drive every solver/graph path ---
+{
+  const envWind=Pure.windVector(25,4,0), cen=[0,0,0];
+  const src=(dx,dy,dz,c=[0,0,0])=>new Float64Array([...c,dx,dy,dz,20,0.5]);
+  const cases={
+    toward:core.effectiveWind(envWind,src(1,0,0),cen),
+    away:core.effectiveWind(envWind,src(-1,0,0),cen),
+    cross:core.effectiveWind(envWind,src(0,0,1),cen),
+    down:core.effectiveWind(envWind,src(0,-1,0),cen),
+    far:core.effectiveWind(envWind,src(1,0,0,[0,3,0]),cen),
+  };
+  const speeds=Object.fromEntries(Object.entries(cases).map(([k,v])=>[k,core.windAngles(v.wind)]));
+  check("effective wind: toward faster than away", speeds.toward[0]>40&&speeds.away[0]<10,
+    `toward=${speeds.toward[0].toFixed(1)} away=${speeds.away[0].toFixed(1)}`);
+  check("effective wind: crosswind beta, down negative alpha, far weight~0",
+    speeds.cross[2]>30&&speeds.down[1]<-20&&cases.far.weights[0]<0.01,
+    `beta=${speeds.cross[2].toFixed(1)} alphaDown=${speeds.down[1].toFixed(1)} farW=${cases.far.weights[0]}`);
+  const vlmToward=core.vlmWind(2,0.35,0.22,5,3,cases.toward.wind,isa[0],0.008,24,6);
+  const vlmAway=core.vlmWind(2,0.35,0.22,5,3,cases.away.wind,isa[0],0.008,24,6);
+  const vlmDown=core.vlmWind(2,0.35,0.22,5,3,cases.down.wind,isa[0],0.008,24,6);
+  check("VLM wind: lift changes toward/away and flips down",
+    vlmToward.rc===0&&vlmAway.rc===0&&vlmDown.rc===0&&
+    Math.abs(vlmToward.out[3]-vlmAway.out[3])>50&&vlmDown.out[3]<0,
+    `lift toward=${vlmToward.out[3].toFixed(1)} away=${vlmAway.out[3].toFixed(1)} down=${vlmDown.out[3].toFixed(1)}`);
+  const rev=core.vlmWind(2,0.35,0.22,5,3,[-20,0,0],isa[0],0.008,24,6);
+  const crossOnly=core.vlmWind(2,0.35,0.22,5,3,[0,0,20],isa[0],0.008,24,6);
+  check("VLM wind: reversed lift negative, pure crosswind refused",
+    rev.rc===0&&rev.out[3]<0&&crossOnly.rc!==0,
+    `revLift=${rev.out[3].toFixed(1)} crossRc=${crossOnly.rc}`);
+  const wing=[2,0.35,0.22,5,3,0.008], xs=[-5,5,15];
+  const swT=core.sweep(wing,"2412",isa[0],isa[3],cases.toward.wind,0,xs);
+  const swA=core.sweep(wing,"2412",isa[0],isa[3],cases.away.wind,0,xs);
+  const swD=core.sweep(wing,"2412",isa[0],isa[3],cases.down.wind,0,xs);
+  check("core sweep graph series differ by source direction",
+    swT.rc===0&&swA.rc===0&&swD.rc===0&&
+    Math.abs(swT.rows[1][1]-swA.rows[1][1])>0.5&&swD.rows[1][1]<0,
+    `Cl@+5 toward=${swT.rows[1][1].toFixed(3)} away=${swA.rows[1][1].toFixed(3)} down=${swD.rows[1][1].toFixed(3)}`);
+  const q1=core.basic(isa[0],20,isa[3],isa[4],1,1,0,0)[0];
+  const q2=core.basic(isa[0],40,isa[3],isa[4],1,1,0,0)[0];
+  const qHalfRho=core.basic(isa[0]/2,20,isa[3],isa[4],1,1,0,0)[0];
+  check("Level 1 scaling: q x4 at 2x speed, x0.5 at half density",
+    near(q2/q1,4,1e-6)&&near(qHalfRho/q1,0.5,1e-6),`q=${q1.toFixed(1)}->${q2.toFixed(1)}`);
+}
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nAll checks passed (page logic + real WASM core).");
 process.exit(failures ? 1 : 0);

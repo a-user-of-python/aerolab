@@ -16,10 +16,14 @@ portable C++17 numerical core (`core/`, C API in `core/include/aerocore.h`).
   bounce-back. This is real CFD; it is NOT RANS k-omega/SST — those are
   future/progressive work and are never claimed.
 
-Every result is labelled with its solver and assumptions. Validation against
-theory/reference cases lives in `core/tests/` and `VALIDATION.md`.
+Every result is labelled with its solver and assumptions. All solvers,
+sweeps/graphs, colour fields, and Will-It-Fly consume the same effective wind
+(environment/freestream plus every airflow source, with spatial weights);
+changing an input marks prior outputs stale. Validation against
+theory/reference cases lives in `core/tests/` and `VALIDATION.md`; the v1.1
+full input-sensitivity audit is in `docs/AUDIT.md`.
 
 ## Status
-v1.0 shipped: IPA via CI, website live at https://a-user-of-python.github.io/aerolab/ . CI green is not device verification; the iPad is the final judge.
+v1.1: effective-wind/stale-result fix, Files/Open-In import on iPad, panel/LBM/VLM safeguards. Website: https://a-user-of-python.github.io/aerolab/ . CI green is not device verification; the iPad is the final judge.
 
 License: all rights reserved, viewing only (see LICENSE).

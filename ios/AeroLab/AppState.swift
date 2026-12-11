@@ -72,6 +72,20 @@ final class AppState: ObservableObject {
     @Published var aoaSweep: [SweepPoint] = []
     @Published var speedSweep: [SweepPoint] = []
     @Published var sweepStatus: String = ""
+    // Staleness: set whenever any solver input changes after results exist.
+    // Stale results stay visible but are banner-marked, never shown as fresh.
+    @Published var resultsStale: Bool = false
+    @Published var sweepsStale: Bool = false
+    @Published var flyStale: Bool = false
+    private var inputGeneration: Int = 0
+
+    func markStale() {
+        inputGeneration += 1
+        if results != nil { resultsStale = true }
+        if !aoaSweep.isEmpty || !speedSweep.isEmpty { sweepsStale = true }
+        if flyResult != nil { flyStale = true }
+        bumpLines()
+    }
 
     // Colour field: per-triangle scalars for the active mode.
     @Published var scalarMin: Double = 0
@@ -119,11 +133,45 @@ final class AppState: ObservableObject {
         let a = (1.4 * 287.05 * max(environment.temperatureK, 1)).squareRoot()
         return [rho, environment.temperatureK, environment.pressurePa, mu, a, mu / rho]
     }
-    var wind: Vec3 {
+    /// Environment wind alone (world frame), before airflow sources.
+    var envWind: Vec3 {
         windVector(speed: environment.speed, aoaDeg: environment.aoaDeg,
                    yawDeg: environment.yawDeg)
     }
-    var dynamicPressure: Double { 0.5 * atmosphere[0] * environment.speed * environment.speed }
+    /// Model centroid in world coordinates (placement applied).
+    var worldCentroid: Vec3 {
+        let c = stats?.centroid ?? .zero
+        return placement.position +
+            placementRotate(c, rotationDeg: placement.rotationDeg, inverse: false) * placement.scale
+    }
+    /// Effective relative wind in the BODY frame: environment wind plus every
+    /// airflow source (core superposition with spatial falloff), rotated by
+    /// the inverse placement rotation. This is what every solver, sweep,
+    /// graph and the fly check consume. Aiming a source away, reversing it,
+    /// or rotating the model therefore changes every result.
+    var wind: Vec3 {
+        let eff = Core.effectiveWind(envWind: envWind, sources: sources,
+                                     centroid: worldCentroid)
+        return placementRotate(eff.wind, rotationDeg: placement.rotationDeg, inverse: true)
+    }
+    var sourceWeights: [Double] {
+        Core.effectiveWind(envWind: envWind, sources: sources,
+                           centroid: worldCentroid).weights
+    }
+    /// speed, alpha_eff, beta, in-plane speed, validity flags, speed^2
+    var windInfo: [Double] { Core.windAngles(wind) }
+    var windValidityWarning: String? {
+        let flags = Int(windInfo[4])
+        var parts: [String] = []
+        if flags & 1 != 0 { parts.append("flow is from behind the model (reversed)") }
+        if flags & 2 != 0 { parts.append("effective AoA \(fmt(windInfo[1], 1))° is outside the linear attached-flow range (|AoA| > 15°)") }
+        if flags & 4 != 0 { parts.append("strong crosswind (sideslip \(fmt(windInfo[2], 1))°)") }
+        if flags & 8 != 0 { parts.append("effective wind speed is near zero") }
+        return parts.isEmpty ? nil :
+            "Wind validity: " + parts.joined(separator: "; ") +
+            ". Level 1/2 magnitudes are linear extrapolations there; Level 3 LBM is the trustworthy tier."
+    }
+    var dynamicPressure: Double { 0.5 * atmosphere[0] * wind.length * wind.length }
 
     var refArea: (value: Double, provenance: String) {
         if solver.refAreaOverride > 0 {
@@ -134,7 +182,8 @@ final class AppState: ObservableObject {
         }
         if let s = stats {
             let xy = s.size.x * s.size.y, xz = s.size.x * s.size.z, yz = s.size.y * s.size.z
-            return (max(xy, max(xz, yz)), "largest bounding-box projection (no planform known)")
+            let sc = placement.scale
+            return (max(xy, max(xz, yz)) * sc * sc, "largest bounding-box projection x placement scale^2 (no planform known)")
         }
         return (wing.area, "wing planform area (span x mean chord)")
     }
@@ -146,7 +195,7 @@ final class AppState: ObservableObject {
             return (wing.meanChord, "mean chord")
         }
         if let s = stats, s.size.x > 0 {
-            return (s.size.x, "bounding-box length (X, aft)")
+            return (s.size.x * placement.scale, "bounding-box length (X, aft) x placement scale")
         }
         return (wing.meanChord, "mean chord")
     }
@@ -165,21 +214,43 @@ final class AppState: ObservableObject {
         meshData = nil; meshFileName = ""; meshFormat = ""
     }
 
+    /// Import a model picked in the Files app / handed over via Open In.
+    /// Copies the file into the app's Documents/ImportedModels so it
+    /// persists after the security-scoped access ends.
     func importMesh(url: URL) {
         guard !isRunning else { return }
         let ext = url.pathExtension.lowercased()
         guard ["stl", "obj", "ply", "3mf"].contains(ext) else {
-            meshError = "Unsupported format .\(ext). Supported: STL, OBJ, PLY, 3MF. STEP is not supported (see the note in the Model panel)."
+            meshError = "\(url.lastPathComponent) is not a supported model file. AeroLab imports STL, OBJ, PLY and 3MF meshes (STEP is not supported — export a mesh from your CAD tool)."
             return
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let data = try Data(contentsOf: url)
+            if data.isEmpty {
+                meshError = "\(url.lastPathComponent) is empty (0 bytes), so there is no model to import."
+                return
+            }
+            // Persist a copy inside the app container.
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let dir = docs.appendingPathComponent("ImportedModels", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent(url.lastPathComponent), options: .atomic)
             loadMeshData(data, format: ext, name: url.lastPathComponent)
         } catch {
-            meshError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+            meshError = "Could not read \(url.lastPathComponent) from Files: \(error.localizedDescription)"
         }
+    }
+
+    /// Open In / share-sheet handover (Info.plist document types).
+    func handleOpenURL(_ url: URL) {
+        if url.pathExtension.lowercased() == "json" {
+            importProject(url: url)
+        } else {
+            importMesh(url: url)
+        }
+        section = .model
     }
 
     func loadMeshData(_ data: Data, format: String, name: String) {
@@ -202,6 +273,8 @@ final class AppState: ObservableObject {
         indices = geo.indices
         stats = Core.meshStats(handle)
         results = nil
+        resultsStale = false; sweepsStale = false; flyStale = false
+        flyResult = nil; aoaSweep = []; speedSweep = []; sweepStatus = ""
         triCp = []; triSpeed = []; triPressure = []
         field = []; hasField = false
         scalarLabel = "Run a solver to colour the model."
@@ -314,11 +387,12 @@ final class AppState: ObservableObject {
         runStatus = "Cancelling…"
     }
 
-    private func decompose(force: Vec3, moment: Vec3, q: Double,
-                           refArea: Double, refLength: Double) -> AeroResults {
+    /// Decompose a body-frame force on wind axes using CAPTURED run inputs
+    /// (never re-reads live UI state, so editing during a run cannot create
+    /// hybrid results).
+    private func decompose(force: Vec3, moment: Vec3, wind: Vec3, atm: [Double],
+                           q: Double, refArea: Double, refLength: Double) -> AeroResults {
         var r = AeroResults()
-        // Drag along the wind, lift perpendicular to it in the +Y (up)
-        // sense, side along +Z (starboard) at zero yaw. See windAxes.
         let axes = windAxes(wind)
         let drag = force.dot(axes.drag)
         let lift = force.dot(axes.lift)
@@ -328,42 +402,57 @@ final class AppState: ObservableObject {
         let qs = q * refArea
         r.cl = qs > 0 ? lift / qs : 0
         r.cd = qs > 0 ? drag / qs : 0
-        // Pitch is about Z (span axis). Cm is reported nose-up positive
-        // (the usual convention, matching the section cm,c/4): an upward
-        // force aft of the centroid gives moment.z > 0 but pitches the
-        // nose down, hence the minus sign.
         r.cm = qs > 0 && refLength > 0 ? -moment.z / (qs * refLength) : 0
         r.q = q
-        let atm = atmosphere
-        r.reynolds = atm[3] > 0 ? atm[0] * environment.speed * refLength / atm[3] : 0
-        r.mach = atm[4] > 0 ? environment.speed / atm[4] : 0
+        let speed = wind.length
+        r.reynolds = atm[3] > 0 ? atm[0] * speed * refLength / atm[3] : 0
+        r.mach = atm[4] > 0 ? speed / atm[4] : 0
         r.refArea = refArea; r.refLength = refLength
-        r.windSpeed = environment.speed; r.aoaDeg = environment.aoaDeg
+        r.windSpeed = speed
+        r.aoaDeg = Core.windAngles(wind)[1]
         return r
+    }
+
+    private func sourceSummary(weights: [Double]) -> String {
+        if sources.isEmpty { return "Airflow sources: none (environment wind only)." }
+        let parts = zip(sources, weights).map { (src, w) in
+            "\(src.name): \(fmt(src.speed, 1)) m/s az \(fmt(src.azimuthDeg, 0))° el \(fmt(src.elevationDeg, 0))° weight \(fmt(w, 2))"
+        }
+        return "Airflow sources: " + parts.joined(separator: "; ") + "."
     }
 
     private func runLevel1() {
         let atm = atmosphere
         let ra = refArea, rl = refLength
-        let out = Core.basic(rho: atm[0], speed: environment.speed, mu: atm[3],
+        let w = wind
+        let speed = w.length
+        let out = Core.basic(rho: atm[0], speed: speed, mu: atm[3],
                              sound: atm[4], refArea: ra.value, refLength: rl.value,
                              cd: solver.level1Cd, cl: solver.level1Cl)
-        // Resolve lift/drag back into a force vector along wind axes:
-        // drag along the wind, lift perpendicular in the +Y sense.
-        let axes = windAxes(wind)
+        let axes = windAxes(w)
         let force = axes.drag * out[3] + axes.lift * out[4]
-        var r = decompose(force: force, moment: .zero, q: out[0],
+        var r = decompose(force: force, moment: .zero, wind: w, atm: atm, q: out[0],
                           refArea: ra.value, refLength: rl.value)
         r.solverLabel = "Level 1 — fundamental equations"
-        r.assumptions = "Lift = q·S·Cl and drag = q·S·Cd with the Cl/Cd you entered. No geometry is solved; this checks units and magnitudes only."
+        r.assumptions = "Lift = q·S·Cl and drag = q·S·Cd with the Cl/Cd you entered, at the EFFECTIVE wind (environment + airflow sources, placement rotation included): \(fmt(speed, 2)) m/s, effective AoA \(fmt(r.aoaDeg, 1))°. No geometry is solved; this checks units and magnitudes only."
         r.coefficientProvenance = "Cl/Cd entered by user; reference area: \(ra.provenance); reference length: \(rl.provenance)."
         r.diagnostics = [
+            "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s",
+            sourceSummary(weights: sourceWeights),
             "q = \(fmt(out[0], 2)) Pa",
             "Re (ref length) = \(fmt(out[1], 4))",
             "Mach = \(fmt(out[2], 3))",
             "Entered Cl = \(fmt(solver.level1Cl)), Cd = \(fmt(solver.level1Cd))",
         ]
+        r.warning = windValidityWarning
+        // Level 1 produces no surface field: clear colours/streamlines so a
+        // previous run's map is never shown next to these numbers.
+        triCp = []; triSpeed = []; triPressure = []
+        field = []; hasField = false
+        scalarLabel = "Level 1 has no surface field — run Level 2 or 3 for colour maps."
+        rebuildVertexColors()
         results = r
+        resultsStale = false
         runStatus = "Level 1 complete."
         section = .results
     }
@@ -380,20 +469,28 @@ final class AppState: ObservableObject {
         let atm = atmosphere
         let ra = refArea, rl = refLength
         let wingCopy = wing
-        let env = environment
         let tc = stats?.triangleCount ?? 0
-        let wetted = stats?.surfaceArea ?? 0
+        let wetted = (stats?.surfaceArea ?? 0) * placement.scale * placement.scale
+        let weights = sourceWeights
+        let summary = sourceSummary(weights: weights)
+        let validity = windValidityWarning
+        let scale2 = placement.scale * placement.scale
+        let generation = inputGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let panel = Core.panel(handle: handle, wind: w, rho: atm[0],
                                    refArea: ra.value, triangleCount: tc)
-            let vlm = Core.vlm(wing: wingCopy, alphaDeg: env.aoaDeg,
-                               speed: env.speed, rho: atm[0])
-            let q = 0.5 * atm[0] * env.speed * env.speed
-            let reChord = atm[3] > 0 ? atm[0] * env.speed * wingCopy.meanChord / atm[3] : 0
-            let section = Core.section(naca4: wingCopy.naca, alphaDeg: env.aoaDeg,
+            let panelError = panel.ok ? "" : Core.lastError
+            let vlm = Core.vlmWind(wing: wingCopy, wind: w, rho: atm[0])
+            let vlmError = vlm.ok ? "" : Core.lastError
+            let speed = w.length
+            let wa = Core.windAngles(w)
+            let alphaEff = wa[1]
+            let q = 0.5 * atm[0] * speed * speed
+            let reChord = atm[3] > 0 ? atm[0] * wa[3] * wingCopy.meanChord / atm[3] : 0
+            let section = Core.section(naca4: wingCopy.naca, alphaDeg: alphaEff,
                                        reynolds: reChord)
-            let ll = Core.liftingLine(wing: wingCopy, alphaDeg: env.aoaDeg,
+            let ll = Core.liftingLine(wing: wingCopy, alphaDeg: alphaEff,
                                       sectionClAlpha: section.ok ? section.out[4] : 2 * Double.pi)
             let buildup = Core.dragBuildup(
                 reynolds: reChord, wettedArea: wetted, refArea: ra.value,
@@ -403,33 +500,54 @@ final class AppState: ObservableObject {
 
             DispatchQueue.main.async {
                 self.isRunning = false
-                if !panel.ok {
-                    self.runStatus = "Panel method failed. \(Core.lastError)"
+                var diag: [String] = [
+                    "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s, effective AoA \(fmt(alphaEff, 1))°, sideslip \(fmt(wa[2], 1))°",
+                    summary,
+                ]
+                var r: AeroResults
+                if panel.ok {
+                    r = self.decompose(force: panel.force * scale2,
+                                       moment: panel.moment * scale2 * self.placement.scale,
+                                       wind: w, atm: atm, q: q,
+                                       refArea: ra.value, refLength: rl.value)
+                    r.solverLabel = "Level 2 — 3D panel method (primary) + VLM + section"
+                    r.panelLiftLimitation = true
+                    diag.append("Panels used: \(fmt(panel.panelsUsed, 0)), solver residual \(fmt(panel.residual, 4))")
+                    diag.append("Panel-method Cl = \(fmt(panel.cl)) (≈0 for a wing by construction: no wake/Kutta — do not use as wing lift), pressure Cd = \(fmt(panel.cdPressure))")
+                    self.triCp = panel.cp
+                    self.deriveScalarsFromCp(q: q, pInf: atm[2], vInf: speed)
+                    self.scalarSourceLabel = "Per-triangle Cp from the panel method at the current effective wind; velocity/pressure derived from Cp (Bernoulli)."
+                } else if vlm.ok {
+                    // Panel refused (e.g. flow normal to a thin wing): show the
+                    // VLM result with the refusal stated, never stale numbers.
+                    r = self.decompose(force: vlm.force, moment: .zero,
+                                       wind: w, atm: atm, q: q,
+                                       refArea: ra.value, refLength: rl.value)
+                    r.solverLabel = "Level 2 — VLM only (panel method refused)"
+                    r.warning = "Panel method refused this configuration: \(panelError) Showing the vortex-lattice result instead; use Level 3 LBM for surface pressures here."
+                    self.triCp = []; self.triSpeed = []; self.triPressure = []
+                    self.scalarLabel = "No panel Cp for this configuration (panel refused). Run Level 3 for a surface field."
+                } else {
+                    self.runStatus = "Level 2 failed. Panel: \(panelError) VLM: \(vlmError)"
                     return
                 }
-                var r = self.decompose(force: panel.force, moment: panel.moment,
-                                       q: q, refArea: ra.value, refLength: rl.value)
-                r.solverLabel = "Level 2 — 3D panel method (primary) + VLM + section"
-                r.panelLiftLimitation = true
-                r.assumptions = "Incompressible, inviscid potential flow on the surface mesh. IMPORTANT: the panel method has no wake and no Kutta condition, so it cannot produce wing lift — panel lift/Cl above are ~0 (possibly slightly negative) by construction, not a measurement of the wing. Use the VLM Cl/lift in Diagnostics for wing lift; use the panel solve for surface Cp/pressure, especially on non-lifting bodies. Panel drag is pressure drag only and under-predicts total drag; use the drag-buildup total Cd for performance estimates. No separation or stall modelling in the panel solve."
-                r.coefficientProvenance = "Cl/Cd from panel force projected on wind axes (panel Cl ~0 by construction — no wake/Kutta; VLM Cl in Diagnostics is the wing-lift estimate); reference area: \(ra.provenance); reference length: \(rl.provenance)."
-                var diag: [String] = [
-                    "Panels used: \(fmt(panel.panelsUsed, 0)), solver residual \(fmt(panel.residual, 4))",
-                    "Panel-method Cl = \(fmt(panel.cl)) (≈0 for a wing by construction: no wake/Kutta — do not use as wing lift), pressure Cd = \(fmt(panel.cdPressure))",
-                ]
+                // Level 2 has no volumetric field: drop old LBM streamlines.
+                self.field = []; self.hasField = false
+                r.assumptions = "Incompressible, inviscid potential flow on the surface mesh at the effective wind (environment + airflow sources superposed at the model centre, placement rotation included). IMPORTANT: the panel method has no wake and no Kutta condition, so it cannot produce wing lift — panel lift/Cl are ~0 by construction. Use the VLM Cl/lift in Diagnostics for wing lift; use the panel solve for surface Cp/pressure, especially on non-lifting bodies. Panel drag is pressure drag only; use the drag-buildup total Cd for performance estimates."
+                r.coefficientProvenance = "Cl/Cd from force projected on effective-wind axes; reference area: \(ra.provenance); reference length: \(rl.provenance)."
                 if vlm.ok {
-                    diag.append("VLM wing (use this for wing lift): Cl \(fmt(vlm.out[0])), lift \(fmt(vlm.out[3], 2)) N, Cdi \(fmt(vlm.out[1])), Cd total est \(fmt(vlm.out[2])), drag \(fmt(vlm.out[4], 2)) N, e \(fmt(vlm.out[5])), AR \(fmt(vlm.out[9], 2)), downwash \(fmt(vlm.out[7], 2))°, Cl-alpha \(fmt(vlm.out[8], 2))/rad")
+                    diag.append("VLM wing (use this for wing lift): Cl \(fmt(vlm.out[0])), lift \(fmt(vlm.out[3], 2)) N, Cdi \(fmt(vlm.out[1])), Cd total est \(fmt(vlm.out[2])), drag \(fmt(vlm.out[4], 2)) N, side force \(fmt(vlm.force.z, 2)) N, e \(fmt(vlm.out[5])), AR \(fmt(vlm.out[9], 2)), downwash \(fmt(vlm.out[7], 2))°, Cl-alpha \(fmt(vlm.out[8], 2))/rad")
                 } else {
-                    diag.append("VLM failed: \(Core.lastError)")
+                    diag.append("VLM refused: \(vlmError)")
                 }
                 if ll.ok {
-                    diag.append("Lifting-line: Cl \(fmt(ll.out[0])), Cdi \(fmt(ll.out[1])), e \(fmt(ll.out[2])), induced angle \(fmt(ll.out[4], 2))°")
+                    diag.append("Lifting-line at effective AoA: Cl \(fmt(ll.out[0])), Cdi \(fmt(ll.out[1])), e \(fmt(ll.out[2])), induced angle \(fmt(ll.out[4], 2))°")
                 }
                 if section.ok {
                     let sep = section.out[8] < 0 ? "none predicted" : "x/c = \(fmt(section.out[8], 2))"
-                    diag.append("Section NACA \(wingCopy.naca): cl \(fmt(section.out[0])), cd est \(fmt(section.out[1], 4)), cm,c/4 \(fmt(section.out[2])), zero-lift angle \(fmt(section.out[3], 2))°, transition x/c \(fmt(section.out[5], 2)), separation \(sep), stall alpha est \(fmt(section.out[9], 1))°")
-                    if env.aoaDeg > section.out[9] {
-                        r.warning = "AoA \(fmt(env.aoaDeg, 1))° exceeds the section stall estimate \(fmt(section.out[9], 1))°. Potential-flow results past stall are not physical."
+                    diag.append("Section NACA \(wingCopy.naca) at effective AoA: cl \(fmt(section.out[0])), cd est \(fmt(section.out[1], 4)), cm,c/4 \(fmt(section.out[2])), zero-lift angle \(fmt(section.out[3], 2))°, transition x/c \(fmt(section.out[5], 2)), separation \(sep), stall alpha est \(fmt(section.out[9], 1))°")
+                    if alphaEff > section.out[9] && r.warning == nil {
+                        r.warning = "Effective AoA \(fmt(alphaEff, 1))° exceeds the section stall estimate \(fmt(section.out[9], 1))°. Potential-flow results past stall are not physical."
                     }
                 } else {
                     diag.append("Section analysis failed (check the NACA code is 4 digits): \(Core.lastError)")
@@ -437,11 +555,13 @@ final class AppState: ObservableObject {
                 if buildup.ok {
                     diag.append("Drag buildup: Cf \(fmt(buildup.out[0], 5)), parasite Cd \(fmt(buildup.out[1], 4)), pressure Cd est \(fmt(buildup.out[2], 4)), induced Cd \(fmt(buildup.out[3], 4)), total Cd \(fmt(buildup.out[4], 4)), friction drag \(fmt(buildup.out[5], 2)) N")
                 }
+                if r.warning == nil { r.warning = validity }
                 r.diagnostics = diag
                 self.results = r
-                self.triCp = panel.cp
-                self.deriveScalarsFromCp(q: q, pInf: atm[2], vInf: env.speed)
-                self.scalarSourceLabel = "Per-triangle Cp from the panel method; velocity/pressure derived from Cp (Bernoulli)."
+                self.resultsStale = self.inputGeneration != generation
+                if self.resultsStale {
+                    self.runStatus = "Level 2 complete, but inputs changed during the run — results are STALE."
+                }
                 self.rebuildVertexColors()
                 self.lineVersion += 1
                 self.runStatus = "Level 2 complete."
@@ -470,55 +590,83 @@ final class AppState: ObservableObject {
         let handle = meshHandle
         let atm = atmosphere
         let ra = refArea, rl = refLength
-        let env = environment
         let w = wind
-        let srcs = sources
         let steps = max(solver.lbmSteps, 1)
         let size = s.size
-        // Domain box in object axes: x streamwise/aft (longest, for the
-        // wake), y up, z span/starboard.
         let domain = Vec3(x: max(size.x * 3.0, 1.0),
                           y: max(size.y * 2.2, 1.0),
                           z: max(size.z * 2.2, 1.0))
         let centroid = s.centroid
         let tc = s.triangleCount
-        // aero_lbm takes DYNAMIC viscosity mu (Pa·s), not nu.
         let mu = atm[3]
+        let summary = sourceSummary(weights: sourceWeights)
+        let validity = windValidityWarning
+        let scale2 = placement.scale * placement.scale
+        let generation = inputGeneration
+        // LBM records in the BODY frame: environment wind and every source
+        // rotated by the inverse placement rotation; source centres mapped
+        // from world into mesh coordinates.
+        var records: [Double] = []
+        let envBody = placementRotate(envWind, rotationDeg: placement.rotationDeg, inverse: true)
+        if envBody.length > 0.01 {
+            records += [0, 0, 0, envBody.unit.x, envBody.unit.y, envBody.unit.z, envBody.length, 0]
+        }
+        for src in sources {
+            let dBody = placementRotate(src.direction, rotationDeg: placement.rotationDeg, inverse: true)
+            let cBody = placementRotate(src.center - placement.position,
+                                        rotationDeg: placement.rotationDeg, inverse: true) *
+                        (1.0 / max(placement.scale, 1e-6))
+            records += [cBody.x, cBody.y, cBody.z, dBody.x, dBody.y, dBody.z, src.speed, src.radius]
+        }
+        if records.isEmpty {
+            isRunning = false
+            progressTimer?.invalidate()
+            runStatus = "Level 3 needs airflow: environment speed is zero and there are no sources."
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let out = Core.lbm(handle: handle, preset: preset, domain: domain,
                                rho: atm[0], dynamicViscosityMu: mu,
                                refArea: ra.value, steps: steps,
-                               sources: srcs, globalWind: w,
+                               records: records,
                                triangleCount: tc, wantField: true)
             DispatchQueue.main.async {
                 self.progressTimer?.invalidate()
                 self.progressTimer = nil
                 self.isRunning = false
                 if out.cancelled {
-                    self.runStatus = "LBM run cancelled after \(fmt(out.diag[0], 0)) steps. Previous results kept."
+                    self.runStatus = "LBM run cancelled after \(fmt(out.diag[0], 0)) steps. Previous results kept and marked stale."
+                    self.resultsStale = self.results != nil
                     return
                 }
                 if !out.ok {
                     self.runStatus = "LBM failed. \(Core.lastError)"
                     return
                 }
-                let q = 0.5 * atm[0] * env.speed * env.speed
-                var r = self.decompose(force: out.force, moment: out.moment,
-                                       q: q, refArea: ra.value, refLength: rl.value)
+                let speed = w.length
+                let q = 0.5 * atm[0] * speed * speed
+                var r = self.decompose(force: out.force * scale2,
+                                       moment: out.moment * scale2 * self.placement.scale,
+                                       wind: w, atm: atm, q: q,
+                                       refArea: ra.value, refLength: rl.value)
                 r.solverLabel = "Level 3 — Lattice-Boltzmann D3Q19 CFD (\(preset.label) grid)"
-                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m (x aft × y up × z span) centred on the mesh centroid; \(steps) steps. Dynamic viscosity mu = \(fmt(mu, 6)) Pa·s passed to aero_lbm (the core derives nu = mu/rho internally)."
-                r.coefficientProvenance = "Cl/Cd from LBM force projected on wind axes (core diag Cl \(fmt(out.diag[3])), Cd \(fmt(out.diag[2]))); reference area: \(ra.provenance); reference length: \(rl.provenance)."
+                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. All airflow sources act spatially and interact in the flow field; placement rotation is applied to wind/source directions. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m centred on the mesh centroid; \(steps) steps."
+                r.coefficientProvenance = "Cl/Cd from LBM force projected on effective-wind axes; reference area: \(ra.provenance); reference length: \(rl.provenance)."
                 r.diagnostics = [
+                    "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s",
+                    summary,
                     "Steps done: \(fmt(out.diag[0], 0)), residual \(fmt(out.diag[1], 4))",
-                    "Core diag Cd = \(fmt(out.diag[2])), Cl = \(fmt(out.diag[3]))",
                     "Max velocity \(fmt(out.diag[4], 2)) m/s, solid cells \(fmt(out.diag[6], 0)), mean density \(fmt(out.diag[7], 4))",
                     "Grid \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2) = \(preset.cellCount) cells",
                 ]
                 if out.diag[5] != 0 {
                     r.warning = "The LBM run diverged (core flag set). Treat these numbers as unreliable: reduce speed, use a finer grid, or check the mesh is watertight."
+                } else {
+                    r.warning = validity
                 }
                 self.results = r
+                self.resultsStale = self.inputGeneration != generation
                 self.field = out.field
                 self.fieldDims = preset.dims
                 self.fieldDomain = domain
@@ -527,9 +675,10 @@ final class AppState: ObservableObject {
                 if out.cp.count == tc && tc > 0 {
                     self.triCp = out.cp
                     self.sampleFieldScalars()
-                    self.scalarSourceLabel = "Per-triangle Cp sampled from LBM near-surface pressure; velocity/pressure sampled from the LBM field at triangle centroids."
+                    self.scalarSourceLabel = "Per-triangle Cp sampled from LBM near-surface pressure at the current configuration; velocity/pressure sampled from the LBM field."
                 } else {
-                    self.scalarSourceLabel = "LBM field available for streamlines; no per-triangle Cp returned."
+                    self.triCp = []; self.triSpeed = []; self.triPressure = []
+                    self.scalarLabel = "LBM field available for streamlines; no per-triangle Cp returned."
                 }
                 self.rebuildVertexColors()
                 self.lineVersion += 1
@@ -618,58 +767,50 @@ final class AppState: ObservableObject {
         return total
     }
 
-    // MARK: Sweeps (real solver calls)
+    // MARK: Sweeps (core aero_sweep: exact graph data path)
 
     func runSweeps() {
         guard !isRunning else { return }
         isRunning = true
-        sweepStatus = "Running AoA and speed sweeps (VLM + section)…"
+        sweepStatus = "Running AoA and speed sweeps at the current effective wind…"
         let wingCopy = wing
-        let env = environment
         let atm = atmosphere
+        let baseWind = wind
+        let wa = windInfo
+        let generation = inputGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            // AoA sweep: offsets -9...+11 deg about the CURRENT effective
+            // wind, plotted at absolute effective AoA. Aiming a source away
+            // shifts/flips this curve; it is never the stored headwind curve.
+            let offsets = stride(from: -9.0, through: 11.0, by: 1.0).map { $0 }
+            let aoaRows = Core.sweep(wing: wingCopy, rho: atm[0], mu: atm[3],
+                                     baseWind: baseWind, mode: 0, xs: offsets)
             var aoa: [SweepPoint] = []
-            var alpha = -5.0
-            while alpha <= 15.01 {
-                let vlm = Core.vlm(wing: wingCopy, alphaDeg: alpha,
-                                   speed: env.speed, rho: atm[0])
-                let re = atm[3] > 0 ? atm[0] * env.speed * wingCopy.meanChord / atm[3] : 0
-                let sec = Core.section(naca4: wingCopy.naca, alphaDeg: alpha, reynolds: re)
-                if vlm.ok {
-                    // Section profile drag replaces the flat cd_profile guess
-                    // when the section solve succeeds.
-                    var cd = vlm.out[2]
-                    if sec.ok {
-                        cd = vlm.out[1] + sec.out[1]
-                    }
-                    aoa.append(SweepPoint(x: alpha, cl: vlm.out[0], cd: cd,
-                                          liftDrag: cd > 1e-9 ? vlm.out[0] / cd : 0,
-                                          lift: vlm.out[3], drag: vlm.out[4],
-                                          q: 0.5 * atm[0] * env.speed * env.speed))
-                }
-                alpha += 1.0
+            var invalid = 0
+            for row in aoaRows {
+                if row[1].isNaN { invalid += 1; continue }
+                aoa.append(SweepPoint(x: wa[1] + row[0], cl: row[1], cd: row[2],
+                                      liftDrag: row[3], lift: row[4], drag: row[5], q: row[6]))
             }
+            let speeds = stride(from: 5.0, through: 60.0, by: 2.5).map { $0 }
+            let speedRows = Core.sweep(wing: wingCopy, rho: atm[0], mu: atm[3],
+                                       baseWind: baseWind, mode: 1, xs: speeds)
             var speed: [SweepPoint] = []
-            var v = 5.0
-            while v <= 60.01 {
-                let vlm = Core.vlm(wing: wingCopy, alphaDeg: env.aoaDeg,
-                                   speed: v, rho: atm[0])
-                if vlm.ok {
-                    speed.append(SweepPoint(x: v, cl: vlm.out[0], cd: vlm.out[2],
-                                            liftDrag: vlm.out[2] > 1e-9 ? vlm.out[0] / vlm.out[2] : 0,
-                                            lift: vlm.out[3], drag: vlm.out[4],
-                                            q: 0.5 * atm[0] * v * v))
-                }
-                v += 2.5
+            for row in speedRows {
+                if row[1].isNaN { invalid += 1; continue }
+                speed.append(SweepPoint(x: row[0], cl: row[1], cd: row[2],
+                                        liftDrag: row[3], lift: row[4], drag: row[5], q: row[6]))
             }
             DispatchQueue.main.async {
                 self.isRunning = false
                 self.aoaSweep = aoa
                 self.speedSweep = speed
-                self.sweepStatus = aoa.isEmpty
+                self.sweepsStale = self.inputGeneration != generation
+                self.sweepStatus = (self.sweepsStale ? "STALE — inputs changed during sweep. " : "") + ( aoa.isEmpty && speed.isEmpty
                     ? "Sweep failed: \(Core.lastError)"
-                    : "Sweeps complete: \(aoa.count) AoA points, \(speed.count) speed points."
+                    : "Sweeps at effective wind \(fmt(baseWind.length, 1)) m/s, AoA \(fmt(wa[1], 1))°, sideslip \(fmt(wa[2], 1))°: \(aoa.count) AoA points, \(speed.count) speed points" +
+                      (invalid > 0 ? ", \(invalid) invalid point(s) omitted (solver refused that configuration)." : "."))
             }
         }
     }
@@ -683,8 +824,11 @@ final class AppState: ObservableObject {
         if flyInputs.useResultCoefficients, let r = results {
             cl = r.cl; cd = r.cd
         }
+        // Speed is the EFFECTIVE wind speed (sources + placement included),
+        // so aiming airflow away changes the verdict inputs too.
         flyResult = Core.fly(inputs: flyInputs, rho: atm[0],
-                             speed: environment.speed, cl: cl, cd: cd)
+                             speed: wind.length, cl: cl, cd: cd)
+        flyStale = false
     }
 
     // MARK: Projects
@@ -790,6 +934,9 @@ final class AppState: ObservableObject {
             loadSample(kind: p.meshSampleKind, scale: p.meshScale)
         }
         results = p.lastResults
+        resultsStale = p.lastResults != nil  // restored, not recomputed
+        flyResult = nil; aoaSweep = []; speedSweep = []
+        sweepsStale = false; flyStale = false
         lineVersion += 1
     }
 
@@ -826,6 +973,7 @@ final class AppState: ObservableObject {
         lines.append("core version,\(Core.version)")
         if let r = results {
             lines.append("")
+            lines.append("results stale (inputs changed since run),\(resultsStale ? "YES" : "no")")
             lines.append("solver,\(r.solverLabel)")
             lines.append("quantity,value,unit")
             lines.append("lift,\(r.lift),N")
@@ -888,7 +1036,10 @@ final class AppState: ObservableObject {
         let atm = atmosphere
         text.append("Environment")
         text.append("  rho \(fmt(atm[0], 4)) kg/m3, T \(fmt(atm[1], 2)) K, p \(fmt(atm[2], 0)) Pa, mu \(fmt(atm[3], 6)) Pa*s")
-        text.append("  wind \(fmt(environment.speed, 2)) m/s, AoA \(fmt(environment.aoaDeg, 2)) deg, yaw \(fmt(environment.yawDeg, 2)) deg")
+        text.append("  environment wind \(fmt(environment.speed, 2)) m/s, AoA \(fmt(environment.aoaDeg, 2)) deg, yaw \(fmt(environment.yawDeg, 2)) deg")
+        text.append("  effective wind (\(fmt(wind.x, 2)), \(fmt(wind.y, 2)), \(fmt(wind.z, 2))) m/s, |V| \(fmt(wind.length, 2)) m/s, effective AoA \(fmt(windInfo[1], 1)) deg, sideslip \(fmt(windInfo[2], 1)) deg")
+        text.append("  " + sourceSummary(weights: sourceWeights))
+        if resultsStale { text.append("  NOTE: results below are STALE (inputs changed since the run).") }
         if let s = stats {
             text.append("  mesh: \(s.triangleCount) triangles, \(s.vertexCount) vertices, area \(fmt(s.surfaceArea)) m2, watertight: \(s.watertight ? "yes" : "no")")
         }

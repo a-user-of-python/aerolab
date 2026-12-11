@@ -1,4 +1,13 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+// Model file types declared in Info.plist (UTImportedTypeDeclarations).
+extension UTType {
+    static var stlModel: UTType { UTType(importedAs: "com.user.aerolab.stl") }
+    static var objModel: UTType { UTType(importedAs: "com.user.aerolab.obj") }
+    static var plyModel: UTType { UTType(importedAs: "com.user.aerolab.ply") }
+    static var threeMFModel: UTType { UTType(importedAs: "com.user.aerolab.3mf") }
+}
 
 // MARK: - Shared controls
 
@@ -105,6 +114,13 @@ struct ContentView: View {
             }
             .navigationTitle(state.section.rawValue)
             .navigationBarTitleDisplayMode(.inline)
+            // Any solver-input change marks existing outputs stale.
+            .onChange(of: state.environment) { _ in state.markStale() }
+            .onChange(of: state.wing) { _ in state.markStale() }
+            .onChange(of: state.solver) { _ in state.markStale() }
+            .onChange(of: state.sources) { _ in state.markStale() }
+            .onChange(of: state.placement) { _ in state.markStale() }
+            .onChange(of: state.flyInputs) { _ in state.markStale() }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -190,7 +206,9 @@ struct ContentView: View {
                 .font(.footnote.monospacedDigit())
                 .frame(width: 320)
             }
-            Text(state.scalarLabel)
+            Text(state.resultsStale && state.colorMode != .solid
+                 ? "STALE colour field — inputs changed since this run."
+                 : state.scalarLabel)
                 .font(.footnote)
                 .frame(width: 320, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)

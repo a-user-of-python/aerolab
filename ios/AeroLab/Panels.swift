@@ -28,15 +28,18 @@ struct ModelPanel: View {
             Button {
                 showImporter = true
             } label: {
-                Label("Import STL / OBJ / PLY / 3MF", systemImage: "square.and.arrow.down")
+                Label("Import from Files (STL / OBJ / PLY / 3MF)", systemImage: "square.and.arrow.down")
             }
             .buttonStyle(.borderedProminent)
             .disabled(state.isRunning)
             .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: [.data],
+                          allowedContentTypes: [.stlModel, .objModel, .plyModel, .threeMFModel],
                           allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    state.importMesh(url: url)
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first { state.importMesh(url: url) }
+                case .failure(let error):
+                    state.meshError = "Import from Files failed: \(error.localizedDescription)"
                 }
             }
             NoteText(text: "STEP import is not supported: STEP is a CAD B-rep format and AeroLab's core works on surface meshes. Export an STL/OBJ/PLY/3MF mesh from your CAD tool instead. Units are assumed to be metres.")
@@ -44,6 +47,11 @@ struct ModelPanel: View {
             Divider()
             Text("Built-in samples").font(.headline)
             NumField(label: "Sample scale", value: $state.sampleScale, unit: "m")
+                .onChange(of: state.sampleScale) { newScale in
+                    if state.meshKind == "sample" && newScale > 0 && !state.isRunning {
+                        state.loadSample(kind: state.sampleKind, scale: newScale)
+                    }
+                }
             ForEach(Array(samples.enumerated()), id: \.offset) { pair in
                 let sample = pair.element
                 Button(sample.label) {
@@ -75,8 +83,8 @@ struct ModelPanel: View {
             }
 
             Divider()
-            Text("Placement (visual only)").font(.headline)
-            NoteText(text: "Moves the model in the viewport. Aerodynamics uses the mesh as loaded; set angle of attack and yaw in Environment, not by rotating here. Rotation axes: X roll (about the aft axis, + = starboard wing down), Y yaw (about the up axis, + = nose toward starboard), Z pitch (about the span axis, + = nose down).")
+            Text("Placement").font(.headline)
+            NoteText(text: "Placement feeds the solvers: rotation turns the model relative to the wind (the wind is rotated into the body frame), scale scales reference area/forces, and position changes how strongly each airflow source reaches the model. Rotation axes: X roll (about the aft axis, + = starboard wing down), Y yaw (about the up axis, + = nose toward starboard), Z pitch (about the span axis, + = nose down).")
             Vec3Field(label: "Position", value: $state.placement.position, unit: "m")
             Vec3Field(label: "Rotation (Euler XYZ)", value: $state.placement.rotationDeg, unit: "°",
                       axisLabels: ["X (roll)", "Y (yaw)", "Z (pitch)"])
@@ -138,9 +146,16 @@ struct EnvironmentPanel: View {
             NumField(label: "Yaw / sideslip (+ = wind toward +Z)", value: $state.environment.yawDeg, unit: "°")
             Slider(value: $state.environment.yawDeg, in: -30...30)
             let w = state.wind
-            InfoRow(label: "Wind vector", value: "(\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s")
+            let wa = state.windInfo
+            InfoRow(label: "Effective wind (body frame)", value: "(\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s")
+            InfoRow(label: "Effective speed / AoA / sideslip", value: "\(fmt(wa[0], 1)) m/s / \(fmt(wa[1], 1))° / \(fmt(wa[2], 1))°")
             InfoRow(label: "Dynamic pressure q", value: "\(fmt(state.dynamicPressure, 2)) Pa")
-            InfoRow(label: "Mach", value: fmt(atm[4] > 0 ? state.environment.speed / atm[4] : 0))
+            InfoRow(label: "Mach (effective)", value: fmt(atm[4] > 0 ? wa[0] / atm[4] : 0))
+            if let warning = state.windValidityWarning {
+                Text(warning).foregroundStyle(.orange).font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            NoteText(text: "Effective wind = environment wind + every airflow source (superposed at the model centre with spatial falloff), rotated by placement. Every solver, graph and the fly check use it. Custom temperature sets Mach only; custom pressure sets the pressure colour-map offset only — neither changes forces (density and viscosity do).")
             NoteText(text: "Convention: +X aft (nose toward -X), +Y up, +Z starboard/span. The wind vector is air velocity relative to the object: at zero AoA/yaw it is (+speed, 0, 0); positive AoA (nose up) gives it a +Y (upward) component, V·(cos AoA, sin AoA, 0) at zero yaw; positive yaw/sideslip gives it a +Z (starboard) component. Imported models should be oriented the same way, in metres.")
                 .onChange(of: state.environment) { _ in state.bumpLines() }
         }
@@ -155,7 +170,7 @@ struct SourcesPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Airflow Sources").font(.title2.weight(.bold))
-            NoteText(text: "Extra local flows (fans, jets, propwash) added on top of the global wind. They are applied by the Level 3 LBM solver; Level 1/2 use the global wind only. Radius 0 means a global inlet. Orange arrows/rings show each source. Direction is where the air flows toward, in object axes (+X aft, +Y up, +Z starboard): azimuth 0 = +X, positive toward +Z; elevation positive toward +Y (up).")
+            NoteText(text: "Fans/jets/propwash added on top of the environment wind. EVERY solver uses them: Level 1/2, sweeps, graphs and the fly check superpose each source at the model centre (weight 1 inside its radius, falling off with distance — shown per source below); Level 3 LBM resolves them spatially in the flow field. Aim a source away or reverse it and every result changes. Radius 0 means a global inlet (full weight everywhere). Direction is where the air flows toward (+X aft, +Y up, +Z starboard): azimuth 0 = +X, 180 = reversed (toward the nose), 90 = crosswind toward +Z; elevation positive toward +Y (up).")
             Button {
                 var s = AirSource()
                 s.name = "Source \(state.sources.count + 1)"
@@ -187,6 +202,9 @@ struct SourcesPanel: View {
                     Vec3Field(label: "Centre", value: $source.center, unit: "m")
                     let d = source.direction
                     InfoRow(label: "Direction", value: "(\(fmt(d.x, 2)), \(fmt(d.y, 2)), \(fmt(d.z, 2)))")
+                    let idx = state.sources.firstIndex(where: { $0.id == source.id }) ?? -1
+                    let weight = idx >= 0 && idx < state.sourceWeights.count ? state.sourceWeights[idx] : 0
+                    InfoRow(label: "Weight at model", value: fmt(weight, 2) + (weight < 0.01 ? " (too far away to matter)" : ""))
                 }
                 .padding(10)
                 .background(Color.secondary.opacity(0.12),
@@ -256,6 +274,10 @@ struct ForcesPanel: View {
             Text("Resultant").font(.headline)
             if state.results == nil {
                 NoteText(text: "No aerodynamic result yet — the resultant below is gravity + point forces only. Run a solver to include air forces.")
+            } else if state.resultsStale {
+                Text("STALE aerodynamic component — inputs changed since that solver run. Gravity/point forces below are current; rerun the solver for a current resultant.")
+                    .foregroundStyle(.orange).font(.footnote.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             let r = state.resultantForce
             InfoRow(label: "Resultant force", value: "(\(fmt(r.x, 2)), \(fmt(r.y, 2)), \(fmt(r.z, 2))) N")

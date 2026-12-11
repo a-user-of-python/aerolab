@@ -336,7 +336,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         // Streamlines through the LBM field.
-        if state.showStreamlines && state.hasField {
+        if state.showStreamlines && state.hasField && !state.resultsStale {
             for line in state.streamlines() {
                 for i in 1..<line.count {
                     let speed = state.sampleField(at: line[i])?.velocity.length
@@ -422,7 +422,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let viewMat = matLookAt(eye: eye, center: target,
                                 up: SIMD3<Float>(Float(upHint.x), Float(upHint.y), Float(upHint.z)))
         let placement = state.placement
-        // Placement Euler XYZ: X roll, Y yaw, Z pitch (visual only).
+        // Placement Euler XYZ: X roll, Y yaw, Z pitch (same rotation applied to wind/sources for solvers).
         let model = matTranslation(placement.position)
             * matRotationZ(placement.rotationDeg.z)
             * matRotationY(placement.rotationDeg.y)
