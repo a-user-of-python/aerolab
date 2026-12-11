@@ -26,6 +26,11 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Test model library folder logic
+        run: |
+          swiftc -O ios/AeroLab/ModelLibrary.swift tools/model_library_test/main.swift -o /tmp/model-library-test
+          /tmp/model-library-test
+
       - name: Copy shared core and generate Xcode project
         run: sh ios/ci_prepare.sh
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // Model file types declared in Info.plist (UTImportedTypeDeclarations).
@@ -14,8 +15,9 @@ extension UTType {
 private let numberFormatter: NumberFormatter = {
     let f = NumberFormatter()
     f.numberStyle = .decimal
-    f.maximumFractionDigits = 6
-    f.minimumFractionDigits = 0
+    f.usesSignificantDigits = true
+    f.maximumSignificantDigits = 6
+    f.minimumSignificantDigits = 1
     f.usesGroupingSeparator = false
     return f
 }()
@@ -116,12 +118,28 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             // Any solver-input change marks existing outputs stale.
             .onChange(of: state.environment) { _ in state.markStale() }
-            .onChange(of: state.wing) { _ in state.markStale() }
-            .onChange(of: state.solver) { _ in state.markStale() }
-            .onChange(of: state.sources) { _ in state.markStale() }
+            .onChange(of: state.wing) { _ in state.markStale(fly: false) }
+            .onChange(of: state.solver) { _ in state.markStale(sweeps: false, fly: false) }
+            .onChange(of: state.sources) { old, new in
+                // Renaming a source is a label change, not physics.
+                var a = old, b = new
+                for i in a.indices { a[i].name = "" }
+                for i in b.indices where i < a.count { b[i].name = "" }
+                if a != b { state.markStale() }
+            }
             .onChange(of: state.placement) { _ in state.markStale() }
-            .onChange(of: state.flyInputs) { _ in state.markStale() }
+            .onChange(of: state.flyInputs) { _ in state.markStale(results: false, sweeps: false) }
             .toolbar {
+                // Numeric fields commit on editing-end; Done forces the
+                // commit so Run never uses the previous value.
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder),
+                            to: nil, from: nil, for: nil)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         showInspector.toggle()
@@ -224,17 +242,17 @@ struct ContentView: View {
 
     private var runBanner: some View {
         HStack(spacing: 12) {
-            ProgressView(value: state.solver.level == 3 ? state.progressFraction : nil)
+            ProgressView(value: state.runningLevel == 3 ? state.progressFraction : nil)
                 .frame(width: 160)
             VStack(alignment: .leading) {
                 Text(state.runStatus).font(.subheadline.weight(.semibold))
-                if state.solver.level == 3 {
+                if state.runningLevel == 3 {
                     Text("\(Int(state.progressFraction * 100))% · residual \(fmt(state.progressResidual, 4))")
                         .font(.footnote.monospacedDigit())
                 }
             }
             Spacer()
-            if state.solver.level == 3 {
+            if state.runningLevel == 3 {
                 Button("Cancel", role: .destructive) { state.cancelRun() }
                     .buttonStyle(.bordered)
             }

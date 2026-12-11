@@ -64,6 +64,7 @@ final class AppState: ObservableObject {
 
     // Solver state
     @Published var isRunning: Bool = false
+    @Published var runningLevel: Int = 0
     @Published var runStatus: String = ""
     @Published var progressFraction: Double = 0
     @Published var progressResidual: Double = 0
@@ -79,12 +80,15 @@ final class AppState: ObservableObject {
     @Published var flyStale: Bool = false
     private var inputGeneration: Int = 0
 
-    func markStale() {
+    func markStale(results staleResults: Bool = true,
+                   sweeps staleSweeps: Bool = true,
+                   fly staleFly: Bool = true) {
         inputGeneration += 1
-        if results != nil { resultsStale = true }
-        if !aoaSweep.isEmpty || !speedSweep.isEmpty { sweepsStale = true }
-        if flyResult != nil { flyStale = true }
+        if staleResults && results != nil { resultsStale = true }
+        if staleSweeps && (!aoaSweep.isEmpty || !speedSweep.isEmpty) { sweepsStale = true }
+        if staleFly && flyResult != nil { flyStale = true }
         bumpLines()
+        scheduleAutoRerun()
     }
 
     // Colour field: per-triangle scalars for the active mode.
@@ -109,6 +113,12 @@ final class AppState: ObservableObject {
     private(set) var colorVersion: Int = 0
     private(set) var lineVersion: Int = 0
 
+    // Model library: Documents/Models, visible in Files (On My iPad >
+    // AeroLab > Models). Created on every launch so the folder is there
+    // to drop files into even before the first import.
+    @Published var libraryEntries: [ModelLibraryEntry] = []
+    @Published var libraryStatus: String = ""
+
     // Projects
     @Published var projectName: String = "Untitled"
     @Published var savedProjects: [String] = []
@@ -117,8 +127,77 @@ final class AppState: ObservableObject {
     private var progressTimer: Timer? = nil
 
     init() {
+        ModelLibrary.ensureFolder(documents: Self.documentsDir)
         loadSample(kind: "wing", scale: 1.0)
         refreshProjectList()
+        refreshLibrary()
+    }
+
+    static var documentsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    var modelsFolder: URL { ModelLibrary.folder(documents: Self.documentsDir) }
+
+    /// Re-read the Models folder. Called on launch, when the Model panel
+    /// appears, when the app returns to the foreground (files may have
+    /// been added in Files while AeroLab was backgrounded), and from the
+    /// library Refresh button.
+    func refreshLibrary() {
+        ModelLibrary.ensureFolder(documents: Self.documentsDir)
+        libraryEntries = ModelLibrary.entries(in: modelsFolder)
+    }
+
+    /// Load a model from the library folder through the same geometry
+    /// pipeline as picker imports.
+    func loadLibraryEntry(_ entry: ModelLibraryEntry) {
+        guard !isRunning else { return }
+        do {
+            let data = try Data(contentsOf: entry.url)
+            if data.isEmpty {
+                meshError = "\(entry.name) is empty (0 bytes), so there is no model to load."
+                return
+            }
+            loadMeshData(data, format: entry.format, name: entry.name)
+            if meshError == nil {
+                libraryStatus = "Loaded \(entry.name) from the Models folder."
+            }
+        } catch {
+            meshError = "Could not read \(entry.name) from the Models folder: \(error.localizedDescription)"
+        }
+    }
+
+    func deleteLibraryEntry(_ entry: ModelLibraryEntry) {
+        do {
+            try FileManager.default.removeItem(at: entry.url)
+            libraryStatus = "Deleted \(entry.name) from the Models folder."
+        } catch {
+            libraryStatus = "Could not delete \(entry.name): \(error.localizedDescription)"
+        }
+        refreshLibrary()
+    }
+
+    /// Rename within the Models folder, keeping the extension. Refuses
+    /// to overwrite an existing file.
+    func renameLibraryEntry(_ entry: ModelLibraryEntry, to newBaseName: String) {
+        let base = newBaseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !base.contains("/") else {
+            libraryStatus = "Rename cancelled: give the file a name without slashes."
+            return
+        }
+        let dest = modelsFolder.appendingPathComponent("\(base).\(entry.format)")
+        guard dest.path != entry.url.path else { return }
+        guard !FileManager.default.fileExists(atPath: dest.path) else {
+            libraryStatus = "Rename failed: \(dest.lastPathComponent) already exists in the Models folder."
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: entry.url, to: dest)
+            libraryStatus = "Renamed \(entry.name) to \(dest.lastPathComponent)."
+        } catch {
+            libraryStatus = "Rename failed: \(error.localizedDescription)"
+        }
+        refreshLibrary()
     }
 
     // MARK: Derived environment values
@@ -173,12 +252,29 @@ final class AppState: ObservableObject {
     }
     var dynamicPressure: Double { 0.5 * atmosphere[0] * wind.length * wind.length }
 
+    /// Geometric scale actually applied to the model: placement scale,
+    /// times sample scale for the wing-like built-in samples (their mesh
+    /// is rebuilt at sampleScale). Wing-definition solvers and reference
+    /// area/length use this so coefficients stay invariant under scaling.
+    var effectiveScale: Double {
+        let sampleFactor = (meshKind == "sample" &&
+            (sampleKind == "wing" || sampleKind == "aircraft" || sampleKind == "airfoil"))
+            ? sampleScale : 1.0
+        return max(placement.scale, 0) * sampleFactor
+    }
+    var scaledWing: WingParams {
+        var w = wing
+        let k = effectiveScale
+        w.span *= k; w.rootChord *= k; w.tipChord *= k
+        return w
+    }
+
     var refArea: (value: Double, provenance: String) {
         if solver.refAreaOverride > 0 {
             return (solver.refAreaOverride, "user override")
         }
         if meshKind == "sample" && (sampleKind == "wing" || sampleKind == "aircraft" || sampleKind == "airfoil") {
-            return (wing.area, "wing planform area (span x mean chord)")
+            return (wing.area * effectiveScale * effectiveScale, "wing planform area x effective scale^2 (placement/sample)")
         }
         if let s = stats {
             let xy = s.size.x * s.size.y, xz = s.size.x * s.size.z, yz = s.size.y * s.size.z
@@ -192,7 +288,7 @@ final class AppState: ObservableObject {
             return (solver.refLengthOverride, "user override")
         }
         if meshKind == "sample" && (sampleKind == "wing" || sampleKind == "aircraft" || sampleKind == "airfoil") {
-            return (wing.meanChord, "mean chord")
+            return (wing.meanChord * effectiveScale, "mean chord x effective scale")
         }
         if let s = stats, s.size.x > 0 {
             return (s.size.x * placement.scale, "bounding-box length (X, aft) x placement scale")
@@ -215,8 +311,9 @@ final class AppState: ObservableObject {
     }
 
     /// Import a model picked in the Files app / handed over via Open In.
-    /// Copies the file into the app's Documents/ImportedModels so it
-    /// persists after the security-scoped access ends.
+    /// Copies the file into Documents/Models (the Files-visible library
+    /// folder) so it persists after the security-scoped access ends and
+    /// shows up in the Model Library list.
     func importMesh(url: URL) {
         guard !isRunning else { return }
         let ext = url.pathExtension.lowercased()
@@ -232,12 +329,19 @@ final class AppState: ObservableObject {
                 meshError = "\(url.lastPathComponent) is empty (0 bytes), so there is no model to import."
                 return
             }
-            // Persist a copy inside the app container.
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let dir = docs.appendingPathComponent("ImportedModels", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: dir.appendingPathComponent(url.lastPathComponent), options: .atomic)
+            // Persist a copy in the Models library folder. If the picked
+            // file already lives there, load it in place.
+            let dir = ModelLibrary.ensureFolder(documents: Self.documentsDir)
+            let dest = dir.appendingPathComponent(url.lastPathComponent)
+            if dest.standardizedFileURL.path != url.standardizedFileURL.path {
+                let target = FileManager.default.fileExists(atPath: dest.path)
+                    && (try? Data(contentsOf: dest)) == data
+                    ? dest
+                    : ModelLibrary.uniqueDestination(for: url.lastPathComponent, in: dir)
+                try? data.write(to: target, options: .atomic)
+            }
             loadMeshData(data, format: ext, name: url.lastPathComponent)
+            refreshLibrary()
         } catch {
             meshError = "Could not read \(url.lastPathComponent) from Files: \(error.localizedDescription)"
         }
@@ -254,6 +358,10 @@ final class AppState: ObservableObject {
     }
 
     func loadMeshData(_ data: Data, format: String, name: String) {
+        guard !isRunning else {
+            meshError = "A solver is running — wait for it to finish or cancel it before loading another model."
+            return
+        }
         let h = Core.meshLoad(format: format, data: data)
         guard h >= 0 else {
             meshError = "Core could not parse \(name) as \(format.uppercased()). \(Core.lastError)"
@@ -373,12 +481,60 @@ final class AppState: ObservableObject {
 
     // MARK: Solver dispatch
 
-    func runSolver() {
+    func runSolver(switchToResults: Bool = true) {
         guard !isRunning else { return }
+        guard placement.scale > 0 else {
+            runStatus = "Placement scale must be greater than zero."
+            return
+        }
+        if solver.level == 2 && (wing.span <= 0 || wing.rootChord <= 0 || wing.tipChord <= 0) {
+            runStatus = "Wing span and chords must be greater than zero for Level 2."
+            return
+        }
+        runningLevel = solver.level
         switch solver.level {
-        case 1: runLevel1()
+        case 1: runLevel1(switchToResults: switchToResults)
         case 3: runLevel3()
-        default: runLevel2()
+        default: runLevel2(switchToResults: switchToResults)
+        }
+    }
+
+    private var autoRerunTimer: Timer? = nil
+    private var autoRerunPending: Bool = false
+
+    private func consumeAutoRerunPending() {
+        guard autoRerunPending, !isRunning else { return }
+        autoRerunPending = false
+        if !aoaSweep.isEmpty || !speedSweep.isEmpty {
+            runSweeps()
+        }
+        if flyResult != nil {
+            runFlyCheck()
+        }
+    }
+
+    /// Inputs changed after results exist: recompute automatically
+    /// (debounced) so the numbers on screen always describe the current
+    /// configuration. Level 3 LBM is too heavy to auto-run; it stays
+    /// banner-marked STALE until run manually. Never switches panels:
+    /// the user may be mid-edit on the Sources/Environment panel.
+    func scheduleAutoRerun() {
+        guard results != nil || !aoaSweep.isEmpty || !speedSweep.isEmpty
+                || flyResult != nil else { return }
+        autoRerunTimer?.invalidate()
+        autoRerunTimer = Timer.scheduledTimer(withTimeInterval: 0.8,
+                                              repeats: false) { [weak self] _ in
+            guard let self = self, !self.isRunning else { return }
+            if self.results != nil && self.solver.level != 3 {
+                // Async Level 2 completion consumes the pending flag and
+                // runs sweeps/fly after; Level 1 is synchronous.
+                self.autoRerunPending = true
+                self.runSolver(switchToResults: false)
+                if !self.isRunning { self.consumeAutoRerunPending() }
+            } else {
+                self.autoRerunPending = true
+                self.consumeAutoRerunPending()
+            }
         }
     }
 
@@ -421,7 +577,7 @@ final class AppState: ObservableObject {
         return "Airflow sources: " + parts.joined(separator: "; ") + "."
     }
 
-    private func runLevel1() {
+    private func runLevel1(switchToResults: Bool = true) {
         let atm = atmosphere
         let ra = refArea, rl = refLength
         let w = wind
@@ -454,10 +610,11 @@ final class AppState: ObservableObject {
         results = r
         resultsStale = false
         runStatus = "Level 1 complete."
-        section = .results
+        runningLevel = 0
+        if switchToResults { section = .results }
     }
 
-    private func runLevel2() {
+    private func runLevel2(switchToResults: Bool = true) {
         guard meshHandle >= 0 else {
             runStatus = "Load a model first."
             return
@@ -468,7 +625,8 @@ final class AppState: ObservableObject {
         let w = wind
         let atm = atmosphere
         let ra = refArea, rl = refLength
-        let wingCopy = wing
+        let wingCopy = scaledWing
+        let capturedScale = placement.scale
         let tc = stats?.triangleCount ?? 0
         let wetted = (stats?.surfaceArea ?? 0) * placement.scale * placement.scale
         let weights = sourceWeights
@@ -500,6 +658,7 @@ final class AppState: ObservableObject {
 
             DispatchQueue.main.async {
                 self.isRunning = false
+                self.runningLevel = 0
                 var diag: [String] = [
                     "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s, effective AoA \(fmt(alphaEff, 1))°, sideslip \(fmt(wa[2], 1))°",
                     summary,
@@ -507,7 +666,7 @@ final class AppState: ObservableObject {
                 var r: AeroResults
                 if panel.ok {
                     r = self.decompose(force: panel.force * scale2,
-                                       moment: panel.moment * scale2 * self.placement.scale,
+                                       moment: panel.moment * scale2 * capturedScale,
                                        wind: w, atm: atm, q: q,
                                        refArea: ra.value, refLength: rl.value)
                     r.solverLabel = "Level 2 — 3D panel method (primary) + VLM + section"
@@ -553,19 +712,19 @@ final class AppState: ObservableObject {
                     diag.append("Section analysis failed (check the NACA code is 4 digits): \(Core.lastError)")
                 }
                 if buildup.ok {
-                    diag.append("Drag buildup: Cf \(fmt(buildup.out[0], 5)), parasite Cd \(fmt(buildup.out[1], 4)), pressure Cd est \(fmt(buildup.out[2], 4)), induced Cd \(fmt(buildup.out[3], 4)), total Cd \(fmt(buildup.out[4], 4)), friction drag \(fmt(buildup.out[5], 2)) N")
+                    diag.append("Drag buildup (form factor 1.15 assumed; Cl/e from VLM" + (vlm.ok ? "" : " — VLM failed, Cl=0/e=0.8 fallbacks used") + "): Cf \(fmt(buildup.out[0], 5)), parasite Cd \(fmt(buildup.out[1], 4)), pressure Cd est \(fmt(buildup.out[2], 4)), induced Cd \(fmt(buildup.out[3], 4)), total Cd \(fmt(buildup.out[4], 4)), friction drag \(fmt(buildup.out[5], 2)) N")
                 }
                 if r.warning == nil { r.warning = validity }
                 r.diagnostics = diag
                 self.results = r
                 self.resultsStale = self.inputGeneration != generation
-                if self.resultsStale {
-                    self.runStatus = "Level 2 complete, but inputs changed during the run — results are STALE."
-                }
                 self.rebuildVertexColors()
                 self.lineVersion += 1
-                self.runStatus = "Level 2 complete."
-                self.section = .results
+                self.runStatus = self.resultsStale
+                    ? "Level 2 complete, but inputs changed during the run — results are STALE."
+                    : "Level 2 complete."
+                if switchToResults { self.section = .results }
+                self.consumeAutoRerunPending()
             }
         }
     }
@@ -602,6 +761,7 @@ final class AppState: ObservableObject {
         let summary = sourceSummary(weights: sourceWeights)
         let validity = windValidityWarning
         let scale2 = placement.scale * placement.scale
+        let capturedScale = placement.scale
         let generation = inputGeneration
         // LBM records in the BODY frame: environment wind and every source
         // rotated by the inverse placement rotation; source centres mapped
@@ -616,10 +776,11 @@ final class AppState: ObservableObject {
             let cBody = placementRotate(src.center - placement.position,
                                         rotationDeg: placement.rotationDeg, inverse: true) *
                         (1.0 / max(placement.scale, 1e-6))
-            records += [cBody.x, cBody.y, cBody.z, dBody.x, dBody.y, dBody.z, src.speed, src.radius]
+            records += [cBody.x, cBody.y, cBody.z, dBody.x, dBody.y, dBody.z, src.speed, src.radius / max(placement.scale, 1e-6)]
         }
         if records.isEmpty {
             isRunning = false
+            runningLevel = 0
             progressTimer?.invalidate()
             runStatus = "Level 3 needs airflow: environment speed is zero and there are no sources."
             return
@@ -635,9 +796,11 @@ final class AppState: ObservableObject {
                 self.progressTimer?.invalidate()
                 self.progressTimer = nil
                 self.isRunning = false
+                self.runningLevel = 0
                 if out.cancelled {
                     self.runStatus = "LBM run cancelled after \(fmt(out.diag[0], 0)) steps. Previous results kept and marked stale."
                     self.resultsStale = self.results != nil
+                    self.bumpLines()
                     return
                 }
                 if !out.ok {
@@ -647,7 +810,7 @@ final class AppState: ObservableObject {
                 let speed = w.length
                 let q = 0.5 * atm[0] * speed * speed
                 var r = self.decompose(force: out.force * scale2,
-                                       moment: out.moment * scale2 * self.placement.scale,
+                                       moment: out.moment * scale2 * capturedScale,
                                        wind: w, atm: atm, q: q,
                                        refArea: ra.value, refLength: rl.value)
                 r.solverLabel = "Level 3 — Lattice-Boltzmann D3Q19 CFD (\(preset.label) grid)"
@@ -752,19 +915,33 @@ final class AppState: ObservableObject {
 
     // +Y is up, so gravity acts in -Y.
     var gravityForce: Vec3 { gravityOn ? Vec3(x: 0, y: -massKg * 9.80665, z: 0) : .zero }
+    /// World-frame resultant: gravity and point forces are world-frame;
+    /// the aero force/moment are body-frame and rotated by placement.
     var resultantForce: Vec3 {
         var total = gravityForce
         for pf in pointForces { total = total + pf.force }
-        if let r = results { total = total + r.force }
+        if let r = results {
+            total = total + placementRotate(r.force, rotationDeg: placement.rotationDeg, inverse: false)
+        }
         return total
     }
     var resultantMomentAboutCentroid: Vec3 {
-        let c = stats?.centroid ?? .zero
-        var total = results?.moment ?? .zero
+        let c = worldCentroid
+        var total = results.map {
+            placementRotate($0.moment, rotationDeg: placement.rotationDeg, inverse: false)
+        } ?? .zero
         for pf in pointForces {
             total = total + (pf.position - c).cross(pf.force)
         }
         return total
+    }
+
+    /// Copy wing area (at effective scale) and Forces-panel mass into
+    /// the fly check, which otherwise uses its own independent inputs.
+    func syncFlyFromWing() {
+        flyInputs.wingArea = scaledWing.area
+        flyInputs.massKg = massKg
+        markStale(results: false, sweeps: false, fly: true)
     }
 
     // MARK: Sweeps (core aero_sweep: exact graph data path)
@@ -773,7 +950,7 @@ final class AppState: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         sweepStatus = "Running AoA and speed sweeps at the current effective wind…"
-        let wingCopy = wing
+        let wingCopy = scaledWing
         let atm = atmosphere
         let baseWind = wind
         let wa = windInfo
@@ -804,6 +981,7 @@ final class AppState: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.isRunning = false
+                self.runningLevel = 0
                 self.aoaSweep = aoa
                 self.speedSweep = speed
                 self.sweepsStale = self.inputGeneration != generation
@@ -1002,6 +1180,7 @@ final class AppState: ObservableObject {
         }
         if !aoaSweep.isEmpty {
             lines.append("")
+            lines.append("sweeps stale (inputs changed since sweep),\(sweepsStale ? "YES" : "no")")
             lines.append("AoA sweep (deg),Cl,Cd,L/D,lift N,drag N,q Pa")
             for p in aoaSweep {
                 lines.append("\(p.x),\(p.cl),\(p.cd),\(p.liftDrag),\(p.lift),\(p.drag),\(p.q)")
@@ -1065,6 +1244,7 @@ final class AppState: ObservableObject {
         }
         if let f = flyResult {
             text.append("")
+            if flyStale { text.append("NOTE: fly verdict below is STALE (inputs changed since the check).") }
             text.append("Will it fly: \(f.verdict)")
             text.append("  Lift/weight \(fmt(f.liftOverWeight, 2)), stall \(fmt(f.stallSpeed, 2)) m/s, min level \(fmt(f.minLevelSpeed, 2)) m/s")
             text.append("  Glide ratio \(fmt(f.glideRatio, 2)), sink \(fmt(f.sinkRate, 2)) m/s, power required \(fmt(f.powerRequired, 1)) W")

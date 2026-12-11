@@ -96,7 +96,7 @@ above gives Cl about -1.93 and from below about +1.85 for the test wing.
 | Will-It-Fly | Environment speed only; manual coefficients could look active while ignored | Effective speed; manual fields disabled when result coefficients active; stale marked | UI wiring audit |
 | Projects | Restored results could look fresh; prior fly/sweeps could remain | Restored results stale; fly/sweeps cleared | Project-load code path |
 | CSV/PDF export | Could export stale data unmarked / mixed config | Stale markers, effective wind, source weights | Export code path |
-| Files import (iPad) | Generic data picker; no Open-In document types | UTType picker for STL/OBJ/PLY/3MF, security-scoped copy to Documents/ImportedModels, Open-In/share-sheet handler, plain errors | CI bundle plist check; picker needs device confirmation |
+| Files import (iPad) | Generic data picker; no Open-In document types | UTType picker for STL/OBJ/PLY/3MF, security-scoped copy to Documents/Models, Open-In/share-sheet handler, plain errors. v1.2: Models folder created on every launch (visible in Files > On My iPad > AeroLab > Models with README.txt), v1.1 ImportedModels migrated in, in-app Model Library lists/loads/renames/deletes folder files and refreshes on panel appear + app foreground | CI bundle plist check + standalone ModelLibrary logic tests (folder creation, migration, filtering); picker/folder visibility needs device confirmation |
 | Web import | Picker + drag-drop existed | Same STL/OBJ/PLY/3MF picker and drag-drop retained; errors surfaced | Page code + Node parse tests |
 | Gravity / mass / point forces (iPad) | Resultant could mix current point forces with stale aero force unmarked | Resultant recomputes live; stale aero component banner-marked | Forces panel wiring |
 | Buttons/toggles | Streamlines toggle could imply a field before LBM; some labels overstated scope | Labels state current-field requirement; dead/global radius/centre controls disabled on web | UI audit |
@@ -128,3 +128,29 @@ validation suite.
   big-endian remain documented limitations.
 - No humidity, object-velocity, angular-velocity, or direct Mach input is
   presented as a control; Mach is derived from effective speed and sound speed.
+
+## v1.2 adversarial audit (device report: "still all faked")
+
+Independent trace of every control to its runtime solver call, iOS + web.
+Findings fixed in v1.2: Models import folder never created until first
+picker import and never listed (now created every launch + Model Library
+UI + legacy migration); results only marked STALE on input change, never
+recomputed (now debounced auto-rerun for Level 1/2, sweeps, fly; LBM stays
+manual + banner); placement/sample scale corrupted Cl/Cd on wing samples
+(reference area/length and wing-definition solvers now scale consistently,
+coefficients invariant); numeric fields could run on uncommitted values
+(keyboard Done + significant-digit formatter); project load during a run
+could free the mesh under the solver (guarded); moment hybrid from live
+scale (captured); resultant frame mixing (world frame); viewport
+arrows/streamlines ignored placement (world transform; stale aero arrow
+greyed); blanket stale-marking scoped per output; cancel/progress keyed
+to running job; LBM source radius scaled; export staleness completed.
+Web: checked-in docs WASM was a stale v1.0 binary beside the v1.1 page
+(CI deploy rebuilt it; page now verifies core exports and fails loudly);
+sideslip sign inverted in page wind rotation (fixed + page-level test);
+panel run resurrected stale LBM streamlines (split stale flags); Airspeed
+desync, unit-switch stale cards, Clear incompleteness, LBM fingerprint
+mesh identity, solver-scope labels (sweep/fly wing-definition inputs).
+Known remaining scope limits, now labelled in UI: wing definition, mesh,
+sweeps and fly check are separate models by design; panel headline lift
+~0 (no wake/Kutta), VLM is the wing-lift path.

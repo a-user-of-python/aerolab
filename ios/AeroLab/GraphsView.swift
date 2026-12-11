@@ -7,7 +7,7 @@ struct GraphsPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Graphs").font(.title2.weight(.bold))
-            NoteText(text: "Sweeps are computed by the core (aero_sweep) at the CURRENT effective wind — environment + airflow sources + placement. AoA sweep rotates the current wind −9°…+11° and plots absolute effective AoA; speed sweep scales it 5–60 m/s keeping direction. Aim a source away and the curves shift/flip. Cd = induced + section profile drag.")
+            NoteText(text: "Sweeps analyse the WING DEFINITION (Solver panel span/chords/NACA), not the loaded mesh. They are computed by the core (aero_sweep) at the CURRENT effective wind — environment + airflow sources + placement. AoA sweep rotates the current wind −9°…+11° and plots absolute effective AoA; speed sweep scales it 5–60 m/s keeping direction. Aim a source away and the curves shift/flip. Cd = induced + section profile drag.")
             Button {
                 state.runSweeps()
             } label: {

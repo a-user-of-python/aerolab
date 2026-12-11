@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 struct ModelPanel: View {
     @EnvironmentObject var state: AppState
     @State private var showImporter = false
+    @State private var renameTarget: ModelLibraryEntry? = nil
+    @State private var renameText: String = ""
 
     private let samples: [(kind: String, label: String)] = [
         ("wing", "Wing (tapered NACA 0012)"),
@@ -43,6 +45,60 @@ struct ModelPanel: View {
                 }
             }
             NoteText(text: "STEP import is not supported: STEP is a CAD B-rep format and AeroLab's core works on surface meshes. Export an STL/OBJ/PLY/3MF mesh from your CAD tool instead. Units are assumed to be metres.")
+
+            Divider()
+            HStack {
+                Text("Model Library").font(.headline)
+                Spacer()
+                Button {
+                    state.refreshLibrary()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+            }
+            NoteText(text: "Files in the Models folder (Files app > On My iPad > AeroLab > Models). Drop STL/OBJ/PLY/3MF files in there, then tap one here to load it. Imports from the button above are copied into the same folder.")
+            if state.libraryEntries.isEmpty {
+                NoteText(text: "The Models folder is empty. Open the Files app, go to On My iPad > AeroLab > Models, and copy a .stl, .obj, .ply or .3mf file in — then come back here and tap Refresh.")
+            } else {
+                ForEach(state.libraryEntries) { entry in
+                    HStack(alignment: .center, spacing: 12) {
+                        Button {
+                            state.loadLibraryEntry(entry)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.name).font(.body.weight(.medium))
+                                    .multilineTextAlignment(.leading)
+                                Text(libraryDetail(entry))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(state.isRunning)
+                        Button {
+                            renameText = String(entry.name.dropLast(entry.format.count + 1))
+                            renameTarget = entry
+                        } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Rename \(entry.name)")
+                        Button(role: .destructive) {
+                            state.deleteLibraryEntry(entry)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Delete \(entry.name)")
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            if !state.libraryStatus.isEmpty {
+                NoteText(text: state.libraryStatus)
+            }
 
             Divider()
             Text("Built-in samples").font(.headline)
@@ -100,6 +156,31 @@ struct ModelPanel: View {
             NumField(label: "Distance", value: $state.camera.distance, unit: "m")
             Vec3Field(label: "Target", value: $state.camera.target, unit: "m")
         }
+        .onAppear { state.refreshLibrary() }
+        .alert("Rename model file", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } })) {
+            TextField("File name", text: $renameText)
+            Button("Rename") {
+                if let target = renameTarget {
+                    state.renameLibraryEntry(target, to: renameText)
+                }
+                renameTarget = nil
+            }
+            Button("Cancel", role: .cancel) { renameTarget = nil }
+        } message: {
+            Text("The .\(renameTarget?.format ?? "") extension is kept.")
+        }
+    }
+
+    private func libraryDetail(_ entry: ModelLibraryEntry) -> String {
+        let size = ByteCountFormatter.string(fromByteCount: entry.sizeBytes,
+                                             countStyle: .file)
+        if let modified = entry.modified {
+            let date = modified.formatted(date: .abbreviated, time: .shortened)
+            return "\(entry.format.uppercased()) · \(size) · \(date)"
+        }
+        return "\(entry.format.uppercased()) · \(size)"
     }
 }
 

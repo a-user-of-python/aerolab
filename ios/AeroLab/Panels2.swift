@@ -53,6 +53,7 @@ struct SolverPanel: View {
 
             Divider()
             Text("Wing definition (VLM / section / sweeps)").font(.headline)
+            NoteText(text: "These fields define the wing analysed by VLM, lifting-line, section, drag buildup and the Graphs sweeps. They do NOT change the displayed mesh or the panel/LBM surface solve — load or import a mesh for that. Headline Level 2 lift is the panel value (~0 for a wing, no wake/Kutta); wing lift is the VLM line in Diagnostics.")
             NoteText(text: "Span is along Z (starboard), chord along X (leading edge toward -X/nose), lift toward +Y (up); positive dihedral raises the tips in +Y, positive sweep moves them aft (+X).")
             NumField(label: "Span", value: $state.wing.span, unit: "m")
             NumField(label: "Root chord", value: $state.wing.rootChord, unit: "m")
@@ -81,7 +82,7 @@ struct SolverPanel: View {
 
             Divider()
             if state.isRunning {
-                if state.solver.level == 3 {
+                if state.runningLevel == 3 {
                     ProgressView(value: state.progressFraction)
                     InfoRow(label: "Progress", value: "\(Int(state.progressFraction * 100))%")
                     InfoRow(label: "Residual", value: fmt(state.progressResidual, 4))
@@ -90,7 +91,7 @@ struct SolverPanel: View {
                 }
                 Text(state.runStatus).font(.footnote)
                     .fixedSize(horizontal: false, vertical: true)
-                if state.solver.level == 3 {
+                if state.runningLevel == 3 {
                     Button("Cancel run", role: .destructive) { state.cancelRun() }
                         .buttonStyle(.bordered)
                 }
@@ -190,6 +191,11 @@ struct FlyPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Will It Fly?").font(.title2.weight(.bold))
             NoteText(text: "Screening check at the current EFFECTIVE wind speed (environment + sources + placement) and density: lift (toward +Y, up) against weight (toward -Y), thrust against drag. It is not a flight clearance.")
+            NoteText(text: "Mass and wing area here are this check's own inputs — they are not read from the mesh, wing definition, or Forces panel unless you sync them:")
+            Button("Sync mass + wing area from Forces / wing definition") {
+                state.syncFlyFromWing()
+            }
+            .buttonStyle(.bordered)
             NumField(label: "Mass", value: $state.flyInputs.massKg, unit: "kg")
             NumField(label: "Wing area", value: $state.flyInputs.wingArea, unit: "m²")
             NumField(label: "Thrust available", value: $state.flyInputs.thrustN, unit: "N")

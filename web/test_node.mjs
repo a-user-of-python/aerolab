@@ -99,7 +99,26 @@ const coreJs = path.join(root, "docs/aerocore.js");
 if (!existsSync(coreJs)) {
   console.log("\nNOTE: docs/aerocore.js not built here — real-core checks skipped.");
   console.log("Build with web/build_wasm.sh (needs Emscripten) or via CI (web/WORKFLOW-WEB.yml).");
-  console.log(failures ? `\n${failures} FAILURE(S)` : "\nPage-logic checks all passed.");
+  
+// Page-level sideslip sign: extract the env() rotation lines from the
+// shipped page and verify beta=+10deg produces vz>0 with
+// asin(vz/|v|)=+10deg (core convention), independently of core code.
+{
+  const fs = await import("node:fs");
+  const page = fs.readFileSync(new URL("../docs/index.html", import.meta.url), "utf8");
+  const m = page.match(/let r=\[u\[0\][^;]+;\s*r=\[[^;]+;/);
+  check("page env() rotation lines found", !!m, m ? "" : "regex missed");
+  if (m) {
+    const u = [1, 0, 0], a = 4 * Math.PI / 180, b = 10 * Math.PI / 180;
+    const r = eval(m[0] + " r");
+    const speed = Math.hypot(...r);
+    const betaDeg = Math.asin(r[2] / speed) * 180 / Math.PI;
+    check("page beta sign: +10deg sideslip gives beta_eff +10deg",
+      Math.abs(betaDeg - 10) < 0.5, `beta_eff=${betaDeg.toFixed(2)}`);
+  }
+}
+
+console.log(failures ? `\n${failures} FAILURE(S)` : "\nPage-logic checks all passed.");
   process.exit(failures ? 1 : 2);
 }
 const require = createRequire(import.meta.url);

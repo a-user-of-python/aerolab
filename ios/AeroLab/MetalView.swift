@@ -278,18 +278,28 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let stats = state.stats
-        let extent = max(stats?.maxDimension ?? 1.0, 0.1)
-        let centroid = stats?.centroid ?? .zero
+        let extent = max((stats?.maxDimension ?? 1.0) * max(state.placement.scale, 0.001), 0.1)
+        // Mesh-space point -> world (placement applied), matching the
+        // mesh model matrix. Arrows/streamlines must live in world too.
+        func toWorld(_ p: Vec3) -> Vec3 {
+            state.placement.position +
+                placementRotate(p, rotationDeg: state.placement.rotationDeg, inverse: false) *
+                state.placement.scale
+        }
+        func dirToWorld(_ v: Vec3) -> Vec3 {
+            placementRotate(v, rotationDeg: state.placement.rotationDeg, inverse: false)
+        }
+        let centroid = state.worldCentroid
 
         // Axes at the origin: X aft (red), Y up (green),
         // Z starboard/span (blue).
         let ax = extent * 0.7
-        arrow(from: .zero, dir: Vec3(x: 1, y: 0, z: 0), length: ax, color: (1, 0.25, 0.25))
-        arrow(from: .zero, dir: Vec3(x: 0, y: 1, z: 0), length: ax, color: (0.3, 1, 0.35))
-        arrow(from: .zero, dir: Vec3(x: 0, y: 0, z: 1), length: ax, color: (0.35, 0.55, 1))
+        arrow(from: state.placement.position, dir: dirToWorld(Vec3(x: 1, y: 0, z: 0)), length: ax, color: (1, 0.25, 0.25))
+        arrow(from: state.placement.position, dir: dirToWorld(Vec3(x: 0, y: 1, z: 0)), length: ax, color: (0.3, 1, 0.35))
+        arrow(from: state.placement.position, dir: dirToWorld(Vec3(x: 0, y: 0, z: 1)), length: ax, color: (0.35, 0.55, 1))
 
         // Global wind arrow upstream of the model.
-        let wind = state.wind
+        let wind = dirToWorld(state.wind)  // state.wind is body-frame
         if wind.length > 0 {
             let start = centroid - wind.unit * (extent * 1.1) + Vec3(x: 0, y: extent * 0.55, z: 0)
             arrow(from: start, dir: wind, length: extent * 0.8, color: (0.2, 0.95, 1))
@@ -318,7 +328,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         // forces (orange), resultant (yellow). Scaled to the largest.
         var vectors: [(Vec3, Vec3, (Float, Float, Float))] = []
         if let r = state.results {
-            vectors.append((centroid, r.force, (1, 0.3, 0.95)))
+            // Aero force is body-frame; grey it out when stale.
+            let c: (Float, Float, Float) = state.resultsStale
+                ? (0.45, 0.45, 0.45) : (1, 0.3, 0.95)
+            vectors.append((centroid, dirToWorld(r.force), c))
         }
         if state.gravityOn {
             vectors.append((centroid, state.gravityForce, (1, 1, 1)))
@@ -344,7 +357,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     let t = state.environment.speed > 0
                         ? speed / (state.environment.speed * 1.6) : 0.5
                     let c = colorMap(t)
-                    seg(line[i - 1], line[i], (Float(c.0), Float(c.1), Float(c.2)))
+                    seg(toWorld(line[i - 1]), toWorld(line[i]), (Float(c.0), Float(c.1), Float(c.2)))
                 }
             }
         }
@@ -364,6 +377,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         parts.append("\(w.x),\(w.y),\(w.z)")
         parts.append(state.showStreamlines ? "sl1" : "sl0")
         parts.append(state.hasField ? "f1" : "f0")
+        parts.append(state.resultsStale ? "stale1" : "stale0")
+        parts.append("\(state.placement.position.x),\(state.placement.position.y),\(state.placement.position.z),\(state.placement.rotationDeg.x),\(state.placement.rotationDeg.y),\(state.placement.rotationDeg.z),\(state.placement.scale)")
+        parts.append("\(state.environment.speed)")
         parts.append(state.gravityOn ? "g1" : "g0")
         parts.append("\(state.massKg)")
         for s in state.sources {

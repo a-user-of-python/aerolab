@@ -64,7 +64,7 @@ same axes (azimuth 0 = +X toward +Z, elevation toward +Y).
 
 ## What it does
 
-- Import STL/OBJ/PLY/3MF through the Files picker or Open In/share sheet (copied into Documents/ImportedModels), or load built-in samples (wing, aircraft,
+- Import STL/OBJ/PLY/3MF through the Files picker or Open In/share sheet (copied into Documents/Models, the Files-visible Model Library folder (On My iPad > AeroLab > Models), which also lists files dropped in via the Files app), or load built-in samples (wing, aircraft,
   airfoil, sphere, cylinder, cube); mesh statistics and watertightness.
 - ISA or custom atmosphere, wind speed/AoA/yaw, multiple local airflow
   sources, gravity + point forces with a live resultant.
