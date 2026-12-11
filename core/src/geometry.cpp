@@ -1,7 +1,7 @@
 // AeroLab core: mesh registry, loaders (STL/OBJ/PLY/3MF), procedural samples, stats.
 // Coordinate convention for samples: +X aft (cruise airflow direction), +Y up, +Z starboard.
 #include "internal.h"
-#include "../include/aerocore.h"
+#include "aerocore.h"
 
 #include <algorithm>
 #include <cctype>

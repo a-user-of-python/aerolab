@@ -20,7 +20,7 @@
 //    reflect the effective (clamped) behaviour, not the nominal Re.
 //  - viscosity argument is dynamic viscosity (Pa*s); nu = viscosity / rho.
 #include "internal.h"
-#include "../include/aerocore.h"
+#include "aerocore.h"
 
 #include <algorithm>
 #include <atomic>

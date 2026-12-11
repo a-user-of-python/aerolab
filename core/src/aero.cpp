@@ -2,7 +2,7 @@
 // drag buildup, rigid-body step, fly analysis.
 // Conventions: +X aft, +Y up, +Z starboard. Wind = air velocity rel. object.
 #include "internal.h"
-#include "../include/aerocore.h"
+#include "aerocore.h"
 
 #include <algorithm>
 #include <cstring>
