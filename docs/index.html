@@ -161,10 +161,48 @@ progress{width:100%;height:20px}
     <div><label for="lbmSteps">Time steps</label><input id="lbmSteps" type="number" step="1" value="600"></div>
     <div><label for="lbmDomain">Domain size × model size</label><input id="lbmDomain" type="number" step="any" value="4"></div>
   </div>
-  <button data-solve="lbm">Run LBM in worker</button>
+  <button data-solve="lbm">Run LBM (live view)</button>
+  <button id="lbmPause" class="secondary" disabled>Pause</button>
   <button id="lbmCancel" class="danger" disabled>Cancel</button>
   <progress id="lbmProgress" value="0" max="1" hidden></progress>
   <div id="lbmStatus" class="small" aria-live="polite"></div>
+  <div id="liveReadout" class="mono" aria-live="polite"></div>
+  <p class="small">While Level 3 runs, particles are advected through the solver's
+  actual published snapshots (core <span class="mono">aero_advect</span>) and the slice
+  plane colours the same snapshot field — no decorative animation. Pause freezes the
+  solver and the particles. After the run the field is labelled FINAL and does not loop.</p>
+  <div class="row">
+    <div><label for="particleCount">Particles (500–8000)</label>
+      <input id="particleCount" type="range" min="500" max="8000" step="250" value="2500">
+      <span id="particleCountVal" class="small">2500</span></div>
+    <div><label for="particleScale">Particle time scale (display only; field is real m/s)</label>
+      <select id="particleScale">
+        <option value="0.05">particle time ×0.05</option>
+        <option value="0.1">particle time ×0.1</option>
+        <option value="0.2" selected>particle time ×0.2</option>
+        <option value="0.5">particle time ×0.5</option>
+        <option value="1">particle time ×1 (real time)</option>
+      </select></div>
+    <div><label for="sliceAxis">Slice plane</label>
+      <select id="sliceAxis">
+        <option value="xy">XY (fixed z)</option>
+        <option value="xz" selected>XZ (fixed y)</option>
+        <option value="yz">YZ (fixed x)</option>
+        <option value="none">No slice</option>
+      </select></div>
+    <div><label for="sliceQty">Slice quantity</label>
+      <select id="sliceQty">
+        <option value="speed" selected>Velocity magnitude (m/s)</option>
+        <option value="vorticity">Vorticity magnitude |ω| (1/s, from snapshot gradients)</option>
+      </select></div>
+  </div>
+  <label for="slicePos">Slice position across domain</label>
+  <input id="slicePos" type="range" min="0" max="100" step="1" value="50">
+  <div id="sliceLegend" style="display:flex;align-items:center;gap:.5rem;margin-top:.35rem">
+    <span id="sliceMin">–</span><canvas id="sliceBar" width="256" height="14"
+      style="flex:1;height:14px;border:1px solid var(--border);border-radius:4px"></canvas>
+    <span id="sliceMax">–</span><span id="sliceLabel" class="small">no live field yet</span></div>
+  <label><input id="showParticles" type="checkbox" checked> Show particles + trails</label>
 </section>
 </div>
 
@@ -362,6 +400,98 @@ const Pure = {
     }
     return pts;
   },
+  // Trilinear sample of a live-snapshot field. dims=[nx,ny,nz],
+  // box=[minx,miny,minz,maxx,maxy,maxz] (object frame, m), layout
+  // ((z*ny)+y)*nx+x, 4 floats per cell (u,v,w,p). Returns [u,v,w,p] or
+  // null outside the box. Display sampling only (slice colours, particle
+  // colour/reseed checks) — particle motion itself is core aero_advect.
+  sampleBox(field,dims,box,p){
+    const g=[0,0,0];
+    for(let k=0;k<3;k++){
+      const span=box[k+3]-box[k];
+      if(!(span>0)||dims[k]<2) return null;
+      g[k]=(p[k]-box[k])/span*(dims[k]-1);
+      if(g[k]<0||g[k]>dims[k]-1) return null;
+    }
+    const i0=[0,1,2].map(k=>Math.min(dims[k]-2,Math.floor(g[k])));
+    const t=[0,1,2].map(k=>g[k]-i0[k]), out=[0,0,0,0];
+    for(let dz=0;dz<2;dz++)for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){
+      const w=(dx?t[0]:1-t[0])*(dy?t[1]:1-t[1])*(dz?t[2]:1-t[2]);
+      const idx=(((i0[2]+dz)*dims[1]+(i0[1]+dy))*dims[0]+(i0[0]+dx))*4;
+      for(let k=0;k<4;k++) out[k]+=w*field[idx+k];
+    }
+    return out;
+  },
+  // Vorticity magnitude |curl u| at p from central differences of the
+  // snapshot field (display quantity, labelled as computed from snapshot
+  // gradients). Returns null outside the box.
+  vorticityMag(field,dims,box,p){
+    const h=[0,1,2].map(k=>(box[k+3]-box[k])/Math.max(1,dims[k]-1));
+    const d=[[],[],[]]; // d[axis][component]
+    for(let axis=0;axis<3;axis++){
+      const pp=p.slice(), pm=p.slice();
+      pp[axis]+=h[axis]; pm[axis]-=h[axis];
+      const sp=Pure.sampleBox(field,dims,box,pp), sm=Pure.sampleBox(field,dims,box,pm);
+      if(!sp||!sm) return null;
+      for(let c=0;c<3;c++) d[axis][c]=(sp[c]-sm[c])/(2*h[axis]);
+    }
+    const wx=d[1][2]-d[2][1], wy=d[2][0]-d[0][2], wz=d[0][1]-d[1][0];
+    return Math.hypot(wx,wy,wz);
+  },
+  // Slice-plane scalar grid from a snapshot field. axis "xy"|"xz"|"yz"
+  // (the two in-plane axes; the third is fixed at pos01 across the box),
+  // qty "speed" (m/s) or "vorticity" (1/s). Returns {nu,nv,values,min,max,
+  // uAxis,vAxis,fixedAxis,fixedValue} with values row-major v-major
+  // (index j*nu+i), sampled trilinearly at cell centres of the plane.
+  sliceValues(field,dims,box,axis,pos01,qty){
+    const axes={xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[axis];
+    if(!axes) return null;
+    const [ua,va,fa]=axes;
+    const nu=Math.min(96,Math.max(2,dims[ua]*2)), nv=Math.min(96,Math.max(2,dims[va]*2));
+    const fixed=box[fa]+Pure.clamp(pos01,0,1)*(box[fa+3]-box[fa]);
+    const values=new Float32Array(nu*nv);
+    let mn=Infinity,mx=-Infinity;
+    for(let j=0;j<nv;j++)for(let i=0;i<nu;i++){
+      const p=[0,0,0];
+      p[ua]=box[ua]+(i+0.5)/nu*(box[ua+3]-box[ua]);
+      p[va]=box[va]+(j+0.5)/nv*(box[va+3]-box[va]);
+      p[fa]=fixed;
+      let val=0;
+      if(qty==="vorticity"){ const w=Pure.vorticityMag(field,dims,box,p); val=w===null?0:w; }
+      else { const s=Pure.sampleBox(field,dims,box,p);
+             val=s?Math.hypot(s[0],s[1],s[2]):0; }
+      values[j*nu+i]=val;
+      if(val<mn)mn=val; if(val>mx)mx=val;
+    }
+    return {nu,nv,values,min:mn,max:mx,uAxis:ua,vAxis:va,fixedAxis:fa,fixedValue:fixed};
+  },
+  // Seed n particles on a plane upstream of the model, facing the wind:
+  // centre = box centre - windDir * (half extent along wind), random
+  // offsets in the perpendicular plane, clamped inside the box (inset
+  // 2%). depth01>0 spreads seeds through an upstream slab of that
+  // fraction of the wind-axis extent (initial fill only). rng: ()->[0,1).
+  seedParticles(n,box,windDir,rng,depth01){
+    const centre=[0,1,2].map(k=>(box[k]+box[k+3])/2);
+    const extent=[0,1,2].map(k=>box[k+3]-box[k]);
+    const wm=Math.hypot(...windDir)||1, d=windDir.map(x=>x/wm);
+    const up=Math.abs(d[1])<0.9?[0,1,0]:[0,0,1];
+    let side=[d[1]*up[2]-d[2]*up[1],d[2]*up[0]-d[0]*up[2],d[0]*up[1]-d[1]*up[0]];
+    const sm=Math.hypot(...side)||1; side=side.map(x=>x/sm);
+    const vert=[side[1]*d[2]-side[2]*d[1],side[2]*d[0]-side[0]*d[2],side[0]*d[1]-side[1]*d[0]];
+    const halfWind=0.5*(Math.abs(d[0])*extent[0]+Math.abs(d[1])*extent[1]+Math.abs(d[2])*extent[2]);
+    const out=new Float32Array(n*3);
+    for(let i=0;i<n;i++){
+      const along=-halfWind*0.92+(depth01?rng()*depth01*halfWind*1.4:0);
+      const a=(rng()*2-1)*halfWind*0.85, b=(rng()*2-1)*halfWind*0.85;
+      for(let k=0;k<3;k++){
+        let v=centre[k]+d[k]*along+side[k]*a+vert[k]*b;
+        const inset=extent[k]*0.02;
+        v=Pure.clamp(v,box[k]+inset,box[k+3]-inset);
+        out[i*3+k]=v;
+      }
+    }
+    return out;
+  },
   // average per-triangle scalars onto vertices (for per-vertex colour)
   triToVertex(triVals,indices,vc){
     const sum=new Float64Array(vc), cnt=new Float64Array(vc);
@@ -401,7 +531,14 @@ function wrapCore(M){
     effectiveWind:cw("aero_effective_wind",null,Array(6).fill("number")),
     windAngles:cw("aero_wind_angles",null,["number","number"]),
     vlmWind:cw("aero_vlm_wind","number",[...Array(11).fill("number"),"number","number","number","number"]),
-    sweep:cw("aero_sweep","number",["number","string","number","number","number","number","number","number","number"])
+    sweep:cw("aero_sweep","number",["number","string","number","number","number","number","number","number","number"]),
+    lbmLiveStart:cw("aero_lbm_live_start","number",Array(13).fill("number")),
+    lbmLiveDims:cw("aero_lbm_live_dims","number",["number","number","number"]),
+    lbmLiveSnapshot:cw("aero_lbm_live_snapshot","number",["number","number","number"]),
+    lbmLivePause:cw("aero_lbm_live_pause","number",["number","number"]),
+    lbmLiveCancel:cw("aero_lbm_live_cancel","number",["number"]),
+    lbmLiveFinish:cw("aero_lbm_live_finish","number",Array(5).fill("number")),
+    advect:cw("aero_advect","number",["number","number","number","number","number","number"])
   };
   function allocDoubles(n){ const p=M._malloc(n*8); if(!p) throw new Error("core out of memory"); return p; }
   function readDoubles(p,n){ return Array.from(M.HEAPF64.subarray(p/8,p/8+n)); }
@@ -507,8 +644,80 @@ function wrapCore(M){
             cp:new Float64Array(M.HEAPF64.subarray(cpP/8,cpP/8+o.tc))};
         });
       } finally{ M._free(srcP); M._free(fieldP); M._free(cpP);
-        if(cbPtr && M.removeFunction) M.removeFunction(cbPtr); } }
+        if(cbPtr && M.removeFunction) M.removeFunction(cbPtr); } },
+    /* ---- v1.3 live LBM session (aero_lbm_live_* + aero_advect) ----
+       Pinned core API: solver on a core-owned thread; snapshot field is
+       dims[0]*dims[1]*dims[2]*4 floats (u,v,w,p), layout
+       ((z*ny)+y)*nx+x, box = object-frame domain box (m).
+       info[10]: step, steps_total, residual, force_x/y/z (N),
+       max_velocity, state (0 running,1 paused,2 done,3 cancelled,
+       4 diverged), mean_density, snapshot_seq. */
+    // opts: {nx,ny,nz,dom:[x,y,z],rho,mu,refArea,steps,sources:Float64Array}
+    // Returns session id >=0 or -1. mu = dynamic viscosity (Pa*s).
+    lbmLiveStart(h,o){
+      const nSrc=Math.floor(o.sources.length/8);
+      const srcP=M._malloc(Math.max(8,o.sources.length*8));
+      try{ M.HEAPF64.set(o.sources,srcP/8);
+        return F.lbmLiveStart(h,o.nx,o.ny,o.nz,o.dom[0],o.dom[1],o.dom[2],
+          o.rho,o.mu,o.refArea,o.steps,srcP,nSrc);
+      } finally{ M._free(srcP); } },
+    lbmLiveDims(id){
+      const dp=M._malloc(12);
+      try{ return withDoubles(6,(p,read)=>{
+        const rc=F.lbmLiveDims(id,dp,p);
+        return {rc, dims:Array.from(M.HEAPU32.subarray(dp/4,dp/4+3)), box:read()};
+      }); } finally{ M._free(dp); } },
+    // Copies the latest published snapshot out. nFloats = dims product *4.
+    lbmLiveSnapshot(id,nFloats){
+      const fieldP=M._malloc(Math.max(4,nFloats*4));
+      try{ return withDoubles(10,(p,read)=>{
+        const rc=F.lbmLiveSnapshot(id,fieldP,p);
+        return {rc, info:read(),
+          field:new Float32Array(M.HEAPF32.subarray(fieldP/4,fieldP/4+nFloats))};
+      }); } finally{ M._free(fieldP); } },
+    lbmLivePause:(id,pause)=>F.lbmLivePause(id,pause?1:0),
+    lbmLiveCancel:id=>F.lbmLiveCancel(id),
+    // Joins the solver thread, frees the session. cp: per-triangle (tc).
+    lbmLiveFinish(id,tc){
+      const cpP=M._malloc(Math.max(8,tc*8));
+      try{ return withDoubles(14,(p,read)=>{
+        const rc=F.lbmLiveFinish(id,p,p+24,p+48,cpP);
+        const v=read();
+        return {rc, force:v.slice(0,3), moment:v.slice(3,6), diag:v.slice(6,14),
+          cp:new Float64Array(M.HEAPF64.subarray(cpP/8,cpP/8+tc))};
+      }); } finally{ M._free(cpP); } },
+    // One-shot particle advection through a snapshot field (RK2 in core).
+    // particles: Float32Array(n*3) updated in place. Returns count moved.
+    advect(field,dims,box,particles,dt){
+      const buf=makeAdvectBuffer(field.length,particles.length/3);
+      try{ buf.setField(field);
+        return buf.advect(dims,box,particles,dt);
+      } finally{ buf.dispose(); } },
+    // Persistent heap buffers for per-frame advection: setField once per
+    // snapshot, advect per render frame without re-copying the field.
+    makeAdvectBuffer:(nFieldFloats,maxParticles)=>
+      makeAdvectBuffer(nFieldFloats,maxParticles)
   };
+  function makeAdvectBuffer(nFieldFloats,maxParticles){
+    const fieldP=M._malloc(Math.max(4,nFieldFloats*4));
+    const partP=M._malloc(Math.max(4,maxParticles*3*4));
+    const dimsP=M._malloc(12), boxP=M._malloc(48);
+    if(!fieldP||!partP||!dimsP||!boxP) throw new Error("core out of memory");
+    return {
+      setField(field){
+        if(field.length>nFieldFloats) throw new Error("snapshot field larger than advect buffer");
+        M.HEAPF32.set(field,fieldP/4); },
+      advect(dims,box,particles,dt){
+        const n=Math.floor(particles.length/3);
+        if(n>maxParticles) throw new Error("too many particles for advect buffer");
+        M.HEAPU32.set(dims,dimsP/4); M.HEAPF64.set(box,boxP/8);
+        M.HEAPF32.set(particles,partP/4);
+        const moved=F.advect(fieldP,dimsP,boxP,partP,n,dt);
+        particles.set(M.HEAPF32.subarray(partP/4,partP/4+n*3));
+        return moved; },
+      dispose(){ M._free(fieldP); M._free(partP); M._free(dimsP); M._free(boxP); }
+    };
+  }
 }
 if(typeof globalThis!=="undefined") globalThis.AeroLabWrapCore=wrapCore;
 </script>
@@ -521,7 +730,11 @@ const S={ core:null, handle:-1, mesh:null, stats:null, meshName:"", meshBytes:nu
   forceVec:null, forceWind:null, cpMeta:null, windVec:[1,0,0], results:[], sweep:[], units:"si",
   stale:{results:false,sweep:false,fly:false,cp:false,lbmField:false,force:false},
   sources:[{name:"Freestream",kind:"global",speed:30,dir:[1,0,0],center:[0,0,0],radius:0}],
-  cam:{az:-0.7,el:0.45,dist:8,target:[0,0,0]}, lbmWorker:null };
+  cam:{az:-0.7,el:0.45,dist:8,target:[0,0,0]}, lbmWorker:null,
+  // v1.3 live CFD view state. phase: idle|running|paused|final|cancelled|diverged
+  live:{phase:"idle",field:null,dims:null,box:null,info:null,wind:null,
+        particles:null,prev:null,ages:null,stillFor:null,advectBuf:null,
+        raf:0,lastT:0,runWindSpeed:0,stale:false} };
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function num(id){ const v=parseFloat($(id).value); return isFinite(v)?v:0; }
 function si(id){ const el=$(id), v=num(id), u=el.dataset.u;
@@ -556,11 +769,20 @@ function markStale(scope){
   if(scope.sweep) S.stale.sweep=true;
   if(scope.fly){ S.stale.fly=true;
     for(const r of S.results) if(r.title==="Will it fly?") r.stale=true; }
-  if(scope.field){ S.stale.cp=true; S.stale.lbmField=true; }
+  if(scope.field){ S.stale.cp=true; S.stale.lbmField=true;
+    // Live/final field no longer describes the inputs: hide it like the
+    // stale Cp/streamlines. A running session keeps going (its result
+    // will be labelled STALE at finish) but its field is hidden.
+    if(S.live.phase==="final"||S.live.phase==="cancelled"||
+       S.live.phase==="diverged") clearLiveView();
+    else if(S.live.phase==="running"||S.live.phase==="paused"){
+      S.live.stale=true; liveReadout(); }
+  }
   if(scope.force) S.stale.force=true;
   updateStaleUI(); updateLegend(); buildLines(); draw();
 }
 function clearOutputs(){
+  if(typeof clearLiveView==="function") clearLiveView();
   S.results=[]; S.sweep=[]; S.cpTri=null; S.cpLabel=""; S.cpMeta=null;
   S.field=null; S.fieldMeta=null; S.forceVec=null; S.forceWind=null;
   S.stale={results:false,sweep:false,fly:false,cp:false,lbmField:false,force:false};
@@ -596,10 +818,17 @@ async function loadCore(){
       document.head.appendChild(s); });
     if(typeof createAeroCore!=="function") throw new Error("aerocore.js did not define createAeroCore()");
     const M=await createAeroCore();
+    // Loud failure on a stale core (v1.2 rule, extended to v1.3 live API):
+    // a wasm without the live symbols must not silently degrade.
+    for(const sym of ["_aero_effective_wind","_aero_wind_angles","_aero_vlm_wind",
+        "_aero_sweep","_aero_panel","_aero_lbm","_aero_fly",
+        "_aero_lbm_live_start","_aero_lbm_live_dims","_aero_lbm_live_snapshot",
+        "_aero_lbm_live_pause","_aero_lbm_live_cancel","_aero_lbm_live_finish",
+        "_aero_advect"])
+      if(typeof M[sym]!=="function")
+        throw new Error("aerocore.wasm beside this page is an old build (missing "+
+          sym.slice(1)+"); rebuild with web/build_wasm.sh or use the CI-deployed site");
     const wrapped=wrapCore(M);
-    for(const fn of ["effectiveWind","windAngles","vlmWind","sweep","panel","lbm","fly"])
-      if(typeof wrapped[fn]!=="function")
-        throw new Error("aerocore.wasm beside this page is an old build (missing aero_"+fn+"); rebuild with web/build_wasm.sh or use the CI-deployed site");
     S.core=wrapped;
     setCoreStatus(true,"Core ready · "+S.core.version());
     refreshEnv();
@@ -762,12 +991,12 @@ void main(){ vec4 w=uModel*vec4(aPos,1.0); vW=w.xyz; vN=mat3(uModel)*aNorm; vC=a
   gl_Position=uMVP*vec4(aPos,1.0); }`;
 const FS=`#version 300 es
 precision highp float; in vec3 vN; in vec3 vC; in vec3 vW; out vec4 o;
-uniform vec3 uCam; uniform float uFlat;
+uniform vec3 uCam; uniform float uFlat; uniform float uAlpha;
 void main(){ vec3 n=normalize(vN); if(!gl_FrontFacing) n=-n;
   vec3 L=normalize(vec3(0.4,0.5,0.8)); vec3 V=normalize(uCam-vW);
   float dif=max(dot(n,L),0.0); float spec=pow(max(dot(reflect(-L,n),V),0.0),40.0)*0.25;
-  vec3 col=vC*(uFlat>0.5?1.0:(0.38+0.72*dif))+spec;
-  o=vec4(col,1.0); }`;
+  vec3 col=vC*(uFlat>0.5?1.0:(0.38+0.72*dif))+spec*(uFlat>0.5?0.0:1.0);
+  o=vec4(col,uAlpha); }`;
 function makeProg(){
   const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
     if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s;};
@@ -907,14 +1136,104 @@ let lineProg=null;
 function makeLineProg(){
   const VS2=`#version 300 es
   layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol;
-  uniform mat4 uMVP; out vec3 vC;
-  void main(){vC=aCol;gl_Position=uMVP*vec4(aPos,1.0);}`;
+  uniform mat4 uMVP; uniform float uPointSize; out vec3 vC;
+  void main(){vC=aCol;gl_PointSize=uPointSize;gl_Position=uMVP*vec4(aPos,1.0);}`;
   const FS2=`#version 300 es
   precision highp float; in vec3 vC; out vec4 o; void main(){o=vec4(vC,1.0);}`;
   const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);return s;};
   const p=gl.createProgram();
   gl.attachShader(p,sh(gl.VERTEX_SHADER,VS2));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS2));
   gl.linkProgram(p); return p;
+}
+/* ---- v1.3 live view rendering: particles+trails, slice plane ---- */
+let partVAO=null, partBuf=null, partCount=0, trailCount=0;
+let sliceVAO=null, sliceCount=0;
+function uploadParticles(){
+  if(!gl||!S.live.particles) { partCount=0; trailCount=0; return; }
+  const p=S.live.particles, prev=S.live.prev, n=p.length/3;
+  const vmax=Math.max(1e-9,(S.live.info&&S.live.info[6])||S.live.runWindSpeed||1);
+  // interleaved pos3 col3 for points, then trail segments prev->curr
+  const data=new Float32Array(n*6+n*12);
+  for(let i=0;i<n;i++){
+    const s=Pure.sampleBox(S.live.field,S.live.dims,S.live.box,
+      [p[i*3],p[i*3+1],p[i*3+2]]);
+    const sp=s?Math.hypot(s[0],s[1],s[2]):0;
+    const c=Pure.colormap(sp/vmax);
+    data.set([p[i*3],p[i*3+1],p[i*3+2],c[0],c[1],c[2]],i*6);
+    const o=n*6+i*12;
+    data.set([prev[i*3],prev[i*3+1],prev[i*3+2],c[0]*0.55,c[1]*0.55,c[2]*0.55,
+              p[i*3],p[i*3+1],p[i*3+2],c[0],c[1],c[2]],o);
+  }
+  if(!partVAO){ partVAO=gl.createVertexArray(); partBuf=gl.createBuffer(); }
+  gl.bindVertexArray(partVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER,partBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+  partCount=n; trailCount=n*2;
+}
+function uploadSlice(){
+  sliceCount=0;
+  if(!gl||!S.live.field||!S.live.dims) return;
+  const axis=$("sliceAxis").value;
+  if(axis==="none"){ updateSliceLegend(null); return; }
+  const qty=$("sliceQty").value, pos=num("slicePos")/100;
+  const sv=Pure.sliceValues(S.live.field,S.live.dims,S.live.box,axis,pos,qty);
+  if(!sv) return;
+  const {nu,nv,values,min,max,uAxis,vAxis,fixedAxis,fixedValue}=sv;
+  const box=S.live.box, range=Math.max(1e-12,max-min);
+  const posArr=new Float32Array(nu*nv*3), colArr=new Float32Array(nu*nv*3),
+        normArr=new Float32Array(nu*nv*3);
+  const nrm=[0,0,0]; nrm[fixedAxis]=1;
+  for(let j=0;j<nv;j++)for(let i=0;i<nu;i++){
+    const idx=j*nu+i, p=[0,0,0];
+    p[uAxis]=box[uAxis]+i/(nu-1)*(box[uAxis+3]-box[uAxis]);
+    p[vAxis]=box[vAxis]+j/(nv-1)*(box[vAxis+3]-box[vAxis]);
+    p[fixedAxis]=fixedValue;
+    posArr.set(p,idx*3); normArr.set(nrm,idx*3);
+    const c=Pure.colormap((values[idx]-min)/range);
+    colArr.set(c,idx*3);
+  }
+  const idxArr=new Uint32Array((nu-1)*(nv-1)*6);
+  let w=0;
+  for(let j=0;j<nv-1;j++)for(let i=0;i<nu-1;i++){
+    const a=j*nu+i,b=a+1,c=a+nu,d=c+1;
+    idxArr[w++]=a;idxArr[w++]=b;idxArr[w++]=c;
+    idxArr[w++]=b;idxArr[w++]=d;idxArr[w++]=c;
+  }
+  if(sliceVAO) gl.deleteVertexArray(sliceVAO);
+  sliceVAO=gl.createVertexArray(); gl.bindVertexArray(sliceVAO);
+  const buf=(loc,data)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,3,gl.FLOAT,false,0,0);};
+  buf(0,posArr); buf(1,normArr); buf(2,colArr);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,idxArr,gl.STATIC_DRAW);
+  sliceCount=idxArr.length;
+  updateSliceLegend({min,max,qty,axis,fixedAxis,fixedValue});
+}
+function updateSliceLegend(info){
+  const bar=$("sliceBar"), ctx=bar.getContext("2d");
+  for(let x=0;x<bar.width;x++){ const c=Pure.colormap(x/bar.width);
+    ctx.fillStyle=`rgb(${c.map(v=>Math.round(v*255)).join(",")})`;
+    ctx.fillRect(x,0,1,bar.height); }
+  if(!info||!S.live.field){
+    $("sliceMin").textContent="–"; $("sliceMax").textContent="–";
+    $("sliceLabel").textContent=S.live.field?"slice off":"no live field yet";
+    return;
+  }
+  const unit=info.qty==="vorticity"?"1/s":uLabel("speed");
+  const disp=v=>info.qty==="vorticity"?v:conv("speed",v);
+  $("sliceMin").textContent=Pure.fmt(disp(info.min));
+  $("sliceMax").textContent=Pure.fmt(disp(info.max));
+  const phase=S.live.phase==="final"?"FINAL field":
+    S.live.phase==="paused"?"PAUSED snapshot":
+    S.live.phase==="cancelled"?"CANCELLED — last snapshot":
+    S.live.phase==="diverged"?"DIVERGED — last snapshot":"live snapshot";
+  $("sliceLabel").textContent=
+    `${info.qty==="vorticity"?"|ω| (from snapshot gradients)":"velocity magnitude"} (${unit}), `+
+    `${info.axis.toUpperCase()} plane at ${"xyz"[info.fixedAxis]}=${Pure.fmt(conv("length",info.fixedValue))} ${uLabel("length")} — ${phase}`+
+    (S.live.info?`, step ${Math.round(S.live.info[0])}/${Math.round(S.live.info[1])}`:"");
 }
 function draw(){
   if(!gl){ return; }
@@ -938,20 +1257,39 @@ function draw(){
     gl.uniform3fv(gl.getUniformLocation(glProg,"uCam"),eye);
     gl.uniform1f(gl.getUniformLocation(glProg,"uFlat"),0);
     gl.bindVertexArray(meshVAO);
+    gl.uniform1f(gl.getUniformLocation(glProg,"uAlpha"),1);
     gl.drawElements(gl.TRIANGLES,meshCount,gl.UNSIGNED_INT,0);
     if($("showWire").checked){
       gl.uniform1f(gl.getUniformLocation(glProg,"uFlat"),1);
       gl.polygonOffset(1,1); // (lines drawn from same index buffer, approximate)
       gl.drawElements(gl.LINES,meshCount,gl.UNSIGNED_INT,0);
     }
+    // live slice plane (translucent, flat colour from snapshot field)
+    if(sliceVAO&&sliceCount&&S.live.field&&!S.live.stale){
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniform1f(gl.getUniformLocation(glProg,"uFlat"),1);
+      gl.uniform1f(gl.getUniformLocation(glProg,"uAlpha"),0.82);
+      gl.bindVertexArray(sliceVAO);
+      gl.drawElements(gl.TRIANGLES,sliceCount,gl.UNSIGNED_INT,0);
+      gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.uniform1f(gl.getUniformLocation(glProg,"uAlpha"),1);
+    }
   }
   if(lineVAO){
     if(!lineProg) lineProg=makeLineProg();
     gl.useProgram(lineProg);
     gl.uniformMatrix4fv(gl.getUniformLocation(lineProg,"uMVP"),false,mvp);
+    gl.uniform1f(gl.getUniformLocation(lineProg,"uPointSize"),3*dpr);
     gl.bindVertexArray(lineVAO);
     gl.lineWidth(2);
     gl.drawArrays(gl.LINES,0,lineCount);
+    // live particles + trails (positions from core aero_advect)
+    if(partVAO&&partCount&&S.live.field&&!S.live.stale&&$("showParticles").checked){
+      gl.bindVertexArray(partVAO);
+      gl.drawArrays(gl.LINES,partCount,trailCount);
+      gl.drawArrays(gl.POINTS,0,partCount);
+    }
   }
 }
 function updateLegend(){
@@ -1145,23 +1483,63 @@ function solveDrag(){
       .concat([["Wetted area",fmtU("area",wet)],["Re (L_ref)",Pure.fmt(re)],["VLM Cl",Pure.fmt(cl)]]),
     (windWarning(e)?windWarning(e)+" ":"")+"Component-buildup estimate, not a flow solution.");
 }
-/* LBM in a Web Worker (separate core instance; mesh recreated there) */
+/* LBM in a Web Worker (separate core instance; mesh recreated there).
+   v1.3: live session first — solver on a core-owned thread inside the
+   worker (pthread build aerocore-mt.js when cross-origin isolated),
+   snapshots posted to the page at <=20 Hz, particles advected on the
+   main thread through the latest snapshot via core aero_advect.
+   If snapshots never advance (single-threaded WASM: no
+   SharedArrayBuffer / no isolation, so the core session thread cannot
+   run), the page says so and falls back to the blocking aero_lbm
+   worker run. No JS physics, no decorative animation, ever. */
 const WORKER_SRC=`
-let core=null, wrap=null;
+let core=null, wrap=null, live=null;
+function loadMesh(m){
+  let h;
+  if(m.sample) h=core.meshSample(m.sample.kind,m.sample.scale);
+  else h=core.meshLoad(m.format,new Uint8Array(m.bytes));
+  if(h<0) throw new Error(core.lastError()||"worker mesh load failed");
+  return h;
+}
+function livePoll(){
+  if(!live) return;
+  const snap=core.lbmLiveSnapshot(live.id,live.nFloats);
+  if(snap.rc!==0) throw new Error("live snapshot failed (code "+snap.rc+")");
+  const state=Math.round(snap.info[7]);
+  if(snap.info[9]!==live.lastSeq||state>=2){
+    live.lastSeq=snap.info[9];
+    postMessage({type:"snapshot",info:snap.info,field:snap.field.buffer},
+      [snap.field.buffer]);
+  }
+  if(state>=2) liveFinish(state);
+}
+function liveFinish(state){
+  if(!live) return;
+  const L=live; live=null;
+  clearInterval(L.timer);
+  const snap=core.lbmLiveSnapshot(L.id,L.nFloats);
+  const fin=core.lbmLiveFinish(L.id,L.tc);
+  core.meshFree(L.h);
+  postMessage({type:"done",live:true,state,rc:fin.rc,force:fin.force,
+    moment:fin.moment,diag:fin.diag,info:snap.info,dims:L.dims,box:L.box,
+    field:snap.field.buffer,cp:fin.cp.buffer},
+    [snap.field.buffer,fin.cp.buffer]);
+}
 onmessage=async ev=>{
   const m=ev.data;
   try{
     if(m.type==="init"){
       importScripts(m.coreJsUrl);
-      const M=await createAeroCore({locateFile:f=>m.baseUrl+f});
+      const opts={locateFile:f=>m.baseUrl+f};
+      // Pthread workers spawn from the MT script URL even though this
+      // worker itself was created from a Blob URL.
+      if(m.mt) opts.mainScriptUrlOrBlob=m.coreJsUrl;
+      const M=await createAeroCore(opts);
       // wrapCore is injected below by the page (same source, no duplication drift)
       core=wrapCore(M);
-      postMessage({type:"ready",version:core.version()});
+      postMessage({type:"ready",version:core.version(),mt:!!m.mt});
     } else if(m.type==="run"){
-      let h;
-      if(m.sample) h=core.meshSample(m.sample.kind,m.sample.scale);
-      else h=core.meshLoad(m.format,new Uint8Array(m.bytes));
-      if(h<0) throw new Error(core.lastError()||"worker mesh load failed");
+      const h=loadMesh(m);
       const tc=core.meshData(h).tc;
       let lastPost=0;
       const r=core.lbm(h,{nx:m.nx,ny:m.ny,nz:m.nz,dom:m.dom,rho:m.rho,mu:m.mu,
@@ -1172,6 +1550,34 @@ onmessage=async ev=>{
       core.meshFree(h);
       postMessage({type:"done",rc:r.rc,force:r.force,moment:r.moment,diag:r.diag,
         field:r.field.buffer,cp:r.cp.buffer},[r.field.buffer,r.cp.buffer]);
+    } else if(m.type==="run-live"){
+      const h=loadMesh(m);
+      const tc=core.meshData(h).tc;
+      const id=core.lbmLiveStart(h,{nx:m.nx,ny:m.ny,nz:m.nz,dom:m.dom,
+        rho:m.rho,mu:m.mu,refArea:m.refArea,steps:m.steps,
+        sources:new Float64Array(m.sources)});
+      if(id<0){ core.meshFree(h);
+        throw new Error(core.lastError()||"live session start failed"); }
+      const d=core.lbmLiveDims(id);
+      if(d.rc!==0){ core.lbmLiveCancel(id); core.lbmLiveFinish(id,tc);
+        core.meshFree(h);
+        throw new Error("live session dims failed (code "+d.rc+")"); }
+      live={id,h,tc,dims:d.dims,box:d.box,
+        nFloats:d.dims[0]*d.dims[1]*d.dims[2]*4,lastSeq:-1,timer:0};
+      postMessage({type:"started",dims:d.dims,box:d.box,tc});
+      live.timer=setInterval(()=>{ try{ livePoll(); }
+        catch(err){ if(live){clearInterval(live.timer); live=null;}
+          postMessage({type:"error",message:String(err&&err.message||err)}); } },50);
+      livePoll();
+    } else if(m.type==="pause"){
+      if(live){ const rc=core.lbmLivePause(live.id,m.pause?1:0);
+        const snap=core.lbmLiveSnapshot(live.id,live.nFloats);
+        postMessage({type:"pause-ack",pause:!!m.pause,rc,info:snap.info,
+          field:snap.field.buffer},[snap.field.buffer]); }
+    } else if(m.type==="cancel"){
+      if(live) core.lbmLiveCancel(live.id);
+      // poll loop observes state=3 and finishes; page terminates us
+      // after a grace period if the solver thread never responds.
     }
   }catch(err){ postMessage({type:"error",message:String(err&&err.message||err)}); }
 };`;
@@ -1185,6 +1591,94 @@ function lbmSourcesArray(e){
   S.sources.forEach((src,i)=>{ if(i!==firstGlobal) arr.push(...sourceRecord(src)); });
   return arr;
 }
+/* ---- live view state management (main thread) ---- */
+const LIVE_STATE_NAMES=["running","paused","done","cancelled","diverged"];
+function clearLiveView(){
+  const L=S.live;
+  if(L.raf) cancelAnimationFrame(L.raf);
+  if(L.advectBuf){ L.advectBuf.dispose(); }
+  S.live={phase:"idle",field:null,dims:null,box:null,info:null,wind:null,
+    particles:null,prev:null,ages:null,stillFor:null,advectBuf:null,
+    raf:0,lastT:0,runWindSpeed:0,stale:false};
+  partCount=0; trailCount=0; sliceCount=0;
+  $("liveReadout").textContent="";
+  updateSliceLegend(null);
+}
+function liveReadout(){
+  const L=S.live, el=$("liveReadout");
+  if(!L.info){ el.textContent=""; return; }
+  const i=L.info, state=LIVE_STATE_NAMES[Math.round(i[7])]||("state "+i[7]);
+  const ld=Pure.liftDrag([i[3],i[4],i[5]],L.wind||[1,0,0]);
+  const phase=L.phase==="final"?"FINAL field — solver done, particles advect through the frozen final field (no playback loop)":
+    L.phase==="cancelled"?"CANCELLED — last snapshot, not a final result":
+    L.phase==="diverged"?"DIVERGED — last snapshot, results invalid":
+    L.phase==="paused"?"PAUSED — solver and particles frozen":"LIVE";
+  el.textContent=
+    `${phase} · step ${Math.round(i[0])}/${Math.round(i[1])} · residual ${Pure.fmt(i[2])} · `+
+    `lift now ${fmtU("force",ld.lift)} · drag now ${fmtU("force",ld.drag)} · `+
+    `max velocity ${fmtU("speed",i[6])} · solver ${state} · snapshot #${Math.round(i[9])}\n`+
+    `particles: ${L.particles?L.particles.length/3:0}, particle time ×${$("particleScale").value} `+
+    `(display scale; field is real m/s), colour = speed 0–${fmtU("speed",Math.max(i[6],1e-9))}`+
+    (L.stale?"\n⚠ inputs changed since this run started — live field hidden, result will be labelled STALE":"");
+}
+function seedLiveParticles(initial){
+  const L=S.live, n=Math.round(num("particleCount"))||2500;
+  const wind=(L.wind&&Math.hypot(...L.wind)>1e-9)?L.wind:[1,0,0];
+  L.particles=Pure.seedParticles(n,L.box,wind,Math.random,initial?0.55:0);
+  L.prev=new Float32Array(L.particles);
+  L.ages=new Float32Array(n); L.stillFor=new Float32Array(n);
+  for(let i=0;i<n;i++) L.ages[i]=Math.random()*5;
+}
+function reseedOne(i){
+  const L=S.live;
+  const wind=(L.wind&&Math.hypot(...L.wind)>1e-9)?L.wind:[1,0,0];
+  const p=Pure.seedParticles(1,L.box,wind,Math.random,0);
+  L.particles.set(p,i*3); L.prev.set(p,i*3);
+  L.ages[i]=0; L.stillFor[i]=0;
+}
+function liveFrame(t){
+  const L=S.live;
+  L.raf=0;
+  if(L.phase!=="running"&&L.phase!=="final") return; // paused/cancelled: frozen
+  if(!L.field||!L.particles||!L.advectBuf) return;
+  const dtReal=L.lastT?Math.min(0.05,(t-L.lastT)/1000):0.016;
+  L.lastT=t;
+  if($("showParticles").checked&&!L.stale){
+    L.prev.set(L.particles);
+    const scale=parseFloat($("particleScale").value)||0.2;
+    L.advectBuf.advect(L.dims,L.box,L.particles,dtReal*scale);
+    const stillThresh=Math.max(0.01,0.001*L.runWindSpeed);
+    for(let i=0;i<L.ages.length;i++){
+      L.ages[i]+=dtReal;
+      const p=[L.particles[i*3],L.particles[i*3+1],L.particles[i*3+2]];
+      const s=Pure.sampleBox(L.field,L.dims,L.box,p);
+      if(!s||L.ages[i]>10){ reseedOne(i); continue; }
+      const sp=Math.hypot(s[0],s[1],s[2]);
+      if(sp<stillThresh){ L.stillFor[i]+=dtReal;
+        if(L.stillFor[i]>1.5) reseedOne(i);
+      } else L.stillFor[i]=0;
+    }
+    uploadParticles();
+  }
+  draw();
+  L.raf=requestAnimationFrame(liveFrame);
+}
+function ensureLiveLoop(){
+  const L=S.live;
+  if(!L.raf&&(L.phase==="running"||L.phase==="final")){
+    L.lastT=0; L.raf=requestAnimationFrame(liveFrame);
+  }
+}
+function onLiveSnapshot(field,info){
+  const L=S.live;
+  L.field=field; L.info=info;
+  if(L.advectBuf) L.advectBuf.setField(field);
+  if(L.phase==="running"||L.phase==="paused"){
+    const st=Math.round(info[7]);
+    if(st===1) L.phase="paused"; else if(st===0) L.phase="running";
+  }
+  uploadSlice(); liveReadout(); ensureLiveLoop(); draw();
+}
 function solveLbm(){
   if(!needMesh()) return;
   const e=env(), [nx,ny,nz]=$("lbmPreset").value.split(",").map(Number);
@@ -1194,23 +1688,69 @@ function solveLbm(){
   const dom=[Math.max(size[0]*k,size[2]*1.2),Math.max(size[1]*k,size[2]*0.8),
              Math.max(size[2]*1.6,size[0]*k)];
   const fingerprint=configFingerprint();
-  const payload={type:"run",nx,ny,nz,dom,rho:e.rho,mu:e.mu,refArea:e.refArea,steps,
+  const payload={nx,ny,nz,dom,rho:e.rho,mu:e.mu,refArea:e.refArea,steps,
     sources:lbmSourcesArray(e),
     sample:S.sample, format:S.meshFormat,
     bytes:S.meshBytes?S.meshBytes.buffer.slice(0):null};
   const prog=$("lbmProgress"), status=$("lbmStatus");
-  prog.hidden=false; prog.value=0; $("lbmCancel").disabled=false;
-  status.textContent=`LBM ${nx}×${ny}×${nz}, ${steps} steps — starting worker…`;
+  if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+  clearLiveView();
+  S.live.wind=e.wind.slice();
+  S.live.runWindSpeed=Math.hypot(...e.wind);
+  prog.hidden=false; prog.value=0;
+  $("lbmCancel").disabled=false; $("lbmPause").disabled=true;
+  $("lbmPause").textContent="Pause";
+  status.textContent=`LBM ${nx}×${ny}×${nz}, ${steps} steps — starting live session…`;
+  let sawLiveStep=false, finished=false, stallTimer=0, cancelTimer=0;
+  const setButtonsRunning=live=>{
+    $("lbmCancel").disabled=false;
+    $("lbmPause").disabled=!live;
+  };
   const finish=(r,via)=>{
-    prog.hidden=true; $("lbmCancel").disabled=true;
-    if(r.rc!==0){ status.textContent="LBM failed: "+(S.core.lastError()||("code "+r.rc)); return; }
+    if(finished) return; finished=true;
+    clearTimeout(stallTimer); clearTimeout(cancelTimer);
+    prog.hidden=true; $("lbmCancel").disabled=true; $("lbmPause").disabled=true;
+    $("lbmPause").textContent="Pause";
+    if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+    const state=r.live?Math.round(r.state):2;
+    if(r.live&&(state===3||state===4)){
+      S.live.phase=state===3?"cancelled":"diverged";
+      if(S.live.raf) cancelAnimationFrame(S.live.raf); S.live.raf=0;
+      if(r.field&&r.dims){ S.live.field=new Float32Array(r.field);
+        S.live.dims=r.dims; S.live.box=r.box; S.live.info=r.info;
+        uploadSlice(); }
+      liveReadout(); draw();
+      status.textContent=state===3?
+        "LBM cancelled — last snapshot shown, labelled CANCELLED. No result recorded.":
+        "LBM diverged — last snapshot shown, labelled DIVERGED. No result recorded.";
+      return;
+    }
+    if(r.rc!==0){ S.live.phase="idle";
+      status.textContent="LBM failed: "+(S.core.lastError()||("code "+r.rc)); return; }
     S.cpTri=new Float64Array(r.cp); S.cpLabel="LBM D3Q19";
     S.cpMeta={rho:e.rho,pInf:e.pInf,V:e.V};
     S.field=new Float32Array(r.field);
-    S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]],wind:e.wind.slice()};
+    if(r.live&&r.dims){
+      const box=r.box;
+      S.fieldMeta={nx:r.dims[0],ny:r.dims[1],nz:r.dims[2],
+        dom:[box[3]-box[0],box[4]-box[1],box[5]-box[2]],
+        centroid:[(box[0]+box[3])/2,(box[1]+box[4])/2,(box[2]+box[5])/2],
+        wind:e.wind.slice()};
+      // FINAL field: particles keep advecting through the frozen final
+      // snapshot, labelled FINAL — solver is done, this is not playback.
+      S.live.phase="final"; S.live.field=S.field; S.live.dims=r.dims;
+      S.live.box=r.box; S.live.info=r.info;
+      if(S.live.advectBuf) S.live.advectBuf.setField(S.field);
+      if(!S.live.particles) seedLiveParticles(true);
+      uploadSlice(); liveReadout(); ensureLiveLoop();
+    } else {
+      S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]],wind:e.wind.slice()};
+      clearLiveView();
+    }
     S.forceVec=r.force; S.forceWind=e.wind.slice();
     const changedDuringRun=configFingerprint()!==fingerprint;
     S.stale.cp=changedDuringRun; S.stale.lbmField=changedDuringRun; S.stale.force=changedDuringRun;
+    if(changedDuringRun) S.live.stale=true;
     const {rows}=forceRows(r.force,r.moment,e), d=r.diag; rows.unshift(...windRows(e));
     rows.push(["Steps done",Pure.fmt(d[0],6)],["Residual",Pure.fmt(d[1])],
       ["Cd (core)",Pure.fmt(d[2])],["Cl (core)",Pure.fmt(d[3])],
@@ -1218,6 +1758,8 @@ function solveLbm(){
       ["Solid cells",Pure.fmt(d[6],7)],["Mean density",Pure.fmt(d[7])],
       ["Grid",`${nx}×${ny}×${nz}`],["Domain",dom.map(x=>fmtU("length",x)).join(" × ")],
       ["Sources",S.sources.map((src,i)=>src.name+" ("+src.kind+", weight "+Pure.fmt(e.weights[i]||0,3)+")").join(", ")]);
+    if(r.live&&r.dims) rows.push(["Live snapshot field",
+      `${r.dims.join("×")} (downsampled from solver grid; streamlines/slice/particles use it)`]);
     const rec=addResult("LBM CFD — "+S.meshName,
       ["Level 3","D3Q19 lattice-Boltzmann","weakly compressible NS","all sources interact spatially",
        "α_eff="+Pure.fmt(e.alphaEff)+"°",via],rows,
@@ -1226,37 +1768,153 @@ function solveLbm(){
       (d[5]?"⚠ Solver reported divergence — do not trust these numbers.":
       "Grid resolution limits accuracy; refine the grid and check convergence before quoting forces."));
     if(changedDuringRun){ rec.stale=true; updateStaleUI(); }
-    status.textContent="LBM done.";
+    status.textContent=r.live?
+      "LBM done — FINAL field shown (solver finished; particles advect through the frozen final snapshot).":
+      "LBM done.";
     uploadMesh(); buildLines(); draw();
   };
-  try{
-    if(S.lbmWorker) S.lbmWorker.terminate();
+  const spawnWorker=(mt,onReady)=>{
     const src="const wrapCore="+wrapCore.toString()+";\n"+WORKER_SRC;
     const w=new Worker(URL.createObjectURL(new Blob([src],{type:"text/javascript"})));
     S.lbmWorker=w;
     const base=new URL(".",location.href).href;
-    w.onmessage=ev=>{
-      const m=ev.data;
-      if(m.type==="ready"){ status.textContent="Worker core "+m.version+" — running…";
-        w.postMessage(payload,payload.bytes?[payload.bytes]:[]); }
-      else if(m.type==="progress"){ prog.value=m.frac;
-        status.textContent=`LBM ${(m.frac*100).toFixed(0)}% · residual ${Pure.fmt(m.res)}`; }
-      else if(m.type==="done"){ finish(m,"Web Worker"); w.terminate(); S.lbmWorker=null; }
-      else if(m.type==="error"){ prog.hidden=true; $("lbmCancel").disabled=true;
-        status.textContent="Worker failed ("+m.message+"). Running on main thread instead — page will pause…";
-        setTimeout(()=>runLbmMain(payload,finish),50); }
-    };
-    w.onerror=err=>{ prog.hidden=true;
-      status.textContent="Worker unavailable ("+(err.message||"error")+"). Running on main thread — page will pause…";
-      setTimeout(()=>runLbmMain(payload,finish),50); };
-    w.postMessage({type:"init",coreJsUrl:base+"aerocore.js",baseUrl:base});
+    w.onmessage=ev=>onReady(w,ev.data);
+    w.onerror=err=>onReady(w,{type:"error",
+      message:(err&&err.message)||"worker error"});
+    w.postMessage({type:"init",
+      coreJsUrl:base+(mt?"aerocore-mt.js":"aerocore.js"),baseUrl:base,mt});
+    return w;
+  };
+  const runBlocking=(reason)=>{
+    if(finished) return;
+    clearTimeout(stallTimer);
+    if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+    clearLiveView();
+    setButtonsRunning(false);
+    status.textContent=reason+
+      " Running the blocking solver in a worker instead — progress only, no live view this run.";
+    try{
+      spawnWorker(false,(w,m)=>{
+        if(m.type==="ready"){
+          status.textContent=reason+" Blocking LBM running in worker ("+m.version+")…";
+          w.postMessage({type:"run",...payload},
+            payload.bytes?[payload.bytes]:[]);
+        } else if(m.type==="progress"){ prog.value=m.frac;
+          status.textContent=`LBM ${(m.frac*100).toFixed(0)}% · residual ${Pure.fmt(m.res)} (blocking run, no live view)`; }
+        else if(m.type==="done") finish(m,"Web Worker (blocking fallback)");
+        else if(m.type==="error"){
+          status.textContent="Worker failed ("+m.message+"). Running on main thread instead — page will pause…";
+          setTimeout(()=>runLbmMain(payload,finish),50); }
+      });
+    }catch(err){
+      status.textContent="Worker unavailable ("+err.message+"). Running on main thread — page will pause…";
+      setTimeout(()=>runLbmMain(payload,finish),50);
+    }
+  };
+  // Live attempt: pthread build when cross-origin isolated (SAB present),
+  // otherwise the single-threaded build (core may still support it; the
+  // stall watchdog decides honestly from observed snapshots).
+  const isolated=!!window.crossOriginIsolated&&
+    typeof SharedArrayBuffer!=="undefined";
+  try{
+    spawnWorker(isolated,(w,m)=>{
+      if(m.type==="ready"){
+        status.textContent="Worker core "+m.version+
+          (m.mt?" (pthread build, cross-origin isolated)":
+                " (single-threaded build — live view needs cross-origin isolation)")+
+          " — starting live session…";
+        // payload.bytes is transferred; keep a copy for a possible fallback
+        const bytesCopy=payload.bytes?payload.bytes.slice(0):null;
+        w.postMessage({type:"run-live",...payload},
+          payload.bytes?[payload.bytes]:[]);
+        payload.bytes=bytesCopy;
+      } else if(m.type==="started"){
+        S.live.phase="running"; S.live.dims=m.dims; S.live.box=m.box;
+        S.live.advectBuf=S.core.makeAdvectBuffer(
+          m.dims[0]*m.dims[1]*m.dims[2]*4,8000);
+        seedLiveParticles(true);
+        setButtonsRunning(true);
+        status.textContent=`LBM live: solver running, snapshot field ${m.dims.join("×")} — particles/slice from real solver snapshots.`;
+        stallTimer=setTimeout(()=>{
+          if(!sawLiveStep&&!finished&&S.live.phase!=="paused")
+            runBlocking("Live snapshots did not advance (step stayed 0): the core "+
+              "session thread cannot run in this build/context — live view needs "+
+              "the pthread build (aerocore-mt.js) on a cross-origin-isolated page "+
+              "(COOP/COEP headers or the coi.js service worker).");
+        },3000);
+      } else if(m.type==="snapshot"){
+        if(m.info[0]>0){ sawLiveStep=true; clearTimeout(stallTimer); }
+        prog.value=m.info[1]>0?m.info[0]/m.info[1]:0;
+        onLiveSnapshot(new Float32Array(m.field),m.info);
+      } else if(m.type==="pause-ack"){
+        onLiveSnapshot(new Float32Array(m.field),m.info);
+        // User intent wins over a snapshot taken before the solver
+        // thread observed the pause flag.
+        S.live.phase=m.pause?"paused":"running";
+        $("lbmPause").textContent=m.pause?"Resume":"Pause";
+        liveReadout();
+        status.textContent=m.pause?
+          "Paused — solver and particles frozen at the current snapshot.":
+          "Resumed — solver running.";
+        if(!m.pause) ensureLiveLoop();
+      } else if(m.type==="done"){
+        if(!sawLiveStep&&m.live&&Math.round(m.state)===2&&
+           !(m.info&&m.info[0]>0)){
+          // Session finished without ever publishing a live step: that is
+          // a blocking run wearing live clothes — label it as such.
+          finish(m,"Web Worker (no live snapshots published)");
+        } else finish(m,"Web Worker (live session)");
+      } else if(m.type==="error"){
+        if(!sawLiveStep&&!finished)
+          runBlocking("Live session unavailable ("+m.message+").");
+        else if(!finished){
+          finished=true; prog.hidden=true;
+          $("lbmCancel").disabled=true; $("lbmPause").disabled=true;
+          status.textContent="Live LBM failed mid-run: "+m.message+
+            " Last snapshot remains shown, labelled by its step. No result recorded.";
+          if(S.live.raf) cancelAnimationFrame(S.live.raf); S.live.raf=0;
+          if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+        }
+      }
+    });
   }catch(err){
-    status.textContent="Worker unavailable ("+err.message+"). Running on main thread — page will pause…";
-    setTimeout(()=>runLbmMain(payload,finish),50);
+    runBlocking("Worker unavailable ("+err.message+").");
   }
+  // Pause / cancel wiring for this run (rebound each run).
+  $("lbmPause").onclick=()=>{
+    if(!S.lbmWorker) return;
+    const pause=S.live.phase!=="paused";
+    S.lbmWorker.postMessage({type:"pause",pause});
+    if(pause){ // freeze particles immediately; solver ack confirms state
+      S.live.phase="paused";
+      if(S.live.raf) cancelAnimationFrame(S.live.raf); S.live.raf=0;
+      draw();
+    }
+  };
+  $("lbmCancel").onclick=()=>{
+    if(finished) return;
+    if(S.live.phase==="running"||S.live.phase==="paused"){
+      status.textContent="Cancelling live session…";
+      if(S.lbmWorker) S.lbmWorker.postMessage({type:"cancel"});
+      cancelTimer=setTimeout(()=>{
+        if(finished) return; finished=true;
+        if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+        prog.hidden=true; $("lbmCancel").disabled=true; $("lbmPause").disabled=true;
+        S.live.phase="cancelled";
+        if(S.live.raf) cancelAnimationFrame(S.live.raf); S.live.raf=0;
+        liveReadout(); draw();
+        status.textContent="LBM cancelled (worker terminated after grace period — "+
+          "solver thread did not acknowledge). Last snapshot shown, labelled CANCELLED.";
+      },4000);
+    } else {
+      if(S.lbmWorker){ S.lbmWorker.terminate(); S.lbmWorker=null; }
+      finished=true; prog.hidden=true;
+      $("lbmCancel").disabled=true; $("lbmPause").disabled=true;
+      status.textContent="LBM cancelled (worker terminated).";
+    }
+  };
 }
 function runLbmMain(p,finish){
-  const e=env(); // payload sources/rho/mu captured at Run; finish() labels staleness
   const r=S.core.lbm(S.handle,{nx:p.nx,ny:p.ny,nz:p.nz,dom:p.dom,rho:p.rho,mu:p.mu,
     refArea:p.refArea,steps:p.steps,tc:S.mesh.tc,sources:new Float64Array(p.sources),
     onProgress:frac=>{ $("lbmProgress").value=frac; return false; }});
@@ -1431,7 +2089,27 @@ function setUnits(u){
 }
 function adoptMeshRefreshInfo(){ renderMeshInfo(); uploadMesh(); }
 /* ---------- wiring ---------- */
+/* Cross-origin isolation for the live-view pthread build: GitHub Pages
+   cannot set COOP/COEP, so docs/coi.js injects them via a service
+   worker. Register once and reload once when it takes control; if
+   isolation still is not available, the live run falls back honestly. */
+function registerCoi(){
+  if(window.crossOriginIsolated) return;
+  if(!("serviceWorker" in navigator)) return;
+  if(location.protocol!=="https:"&&location.hostname!=="localhost"&&
+     location.hostname!=="127.0.0.1") return;
+  navigator.serviceWorker.register("coi.js").then(reg=>{
+    if(!navigator.serviceWorker.controller&&
+       !sessionStorage.getItem("aerolab-coi-reloaded")){
+      sessionStorage.setItem("aerolab-coi-reloaded","1");
+      navigator.serviceWorker.addEventListener("controllerchange",
+        ()=>location.reload(),{once:true});
+      if(reg.active&&!navigator.serviceWorker.controller) location.reload();
+    }
+  }).catch(()=>{ /* isolation unavailable: live view will say so */ });
+}
 function init(){
+  registerCoi();
   renderSources();
   $("loadSample").onclick=loadSample;
   $("fileInput").onchange=e=>{ if(e.target.files[0]) loadMeshFile(e.target.files[0]); };
@@ -1467,9 +2145,17 @@ function init(){
   document.querySelectorAll("[data-solve]").forEach(b=>
     b.onclick=()=>{ try{ solvers[b.dataset.solve](); }
       catch(e){ addResult("Solver error",["error"],[["Message",e.message]]); } });
-  $("lbmCancel").onclick=()=>{ if(S.lbmWorker){S.lbmWorker.terminate();S.lbmWorker=null;}
-    $("lbmProgress").hidden=true; $("lbmCancel").disabled=true;
-    $("lbmStatus").textContent="LBM cancelled (worker terminated)."; };
+  // lbmPause/lbmCancel are rebound per run inside solveLbm().
+  $("particleCount").addEventListener("input",()=>{
+    $("particleCountVal").textContent=$("particleCount").value;
+    if(S.live.box&&(S.live.phase==="running"||S.live.phase==="final"||
+       S.live.phase==="paused")){ seedLiveParticles(true); uploadParticles(); draw(); }
+    liveReadout();
+  });
+  $("particleScale").addEventListener("change",liveReadout);
+  for(const id of ["sliceAxis","sliceQty","slicePos"])
+    $(id).addEventListener("input",()=>{ uploadSlice(); draw(); });
+  $("showParticles").addEventListener("change",()=>{ ensureLiveLoop(); draw(); });
   $("colorMode").onchange=()=>{ uploadMesh(); };
   $("showWire").onchange=draw;
   $("showStream").onchange=()=>{ buildLines(); draw(); };

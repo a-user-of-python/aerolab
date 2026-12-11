@@ -154,3 +154,18 @@ mesh identity, solver-scope labels (sweep/fly wing-definition inputs).
 Known remaining scope limits, now labelled in UI: wing definition, mesh,
 sweeps and fly check are separate models by design; panel headline lift
 ~0 (no wake/Kutta), VLM is the wing-lift path.
+
+## v1.3 live CFD view (device request: show the CFD actually running)
+Core live session API (aero_lbm_live_*): solver thread publishes downsampled
+(<=64/axis) velocity/pressure snapshots + step/residual/force at most every
+~50 ms; UIs pull at ~15-20 Hz. Particles advect via core aero_advect (RK2,
+trilinear) through the latest snapshot; slice plane cut from the same
+snapshot; readouts from the same publish as the field on screen. Pause
+freezes solver step and particles; cancel terminates (incl. while paused);
+after finish the frozen final snapshot is labelled FINAL (steady field, not
+playback). Gates: advect uniform-field exact, solid-body rotation orbit vs
+analytic, zero-field no motion, live snapshots evolve with step, paused
+snapshots byte-identical, live finish matches blocking aero_lbm exactly,
+cancel running/paused. Web: pthread WASM build + COOP/COEP service worker for
+GitHub Pages; if the session thread cannot run, page says so and falls back
+to blocking run with progress only — no JS physics, no decorative animation.

@@ -90,7 +90,7 @@ Vec3 mesh_centroid(const Mesh& m) {
 
 using namespace aero;
 
-extern "C" const char* aero_version(void) { return "AeroLab core 1.1"; }
+extern "C" const char* aero_version(void) { return "AeroLab core 1.3"; }
 extern "C" const char* aero_last_error(void) {
     // Note: returned pointer is invalidated by the next error-setting call.
     static thread_local std::string copy;

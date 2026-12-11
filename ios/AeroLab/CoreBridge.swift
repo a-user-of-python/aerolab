@@ -310,3 +310,140 @@ extension Core {
                          diag: diag, field: field, cp: cp)
     }
 }
+
+// MARK: - Live LBM session (v1.3: watch the CFD actually run)
+//
+// Pinned core API (aerocore.h): the solver runs on a core-owned thread and
+// publishes downsampled snapshots (each dim <= 64, u/v/w/p floats, layout
+// ((z*ny)+y)*nx+x, object frame, m/s + Pa gauge). The UI pulls snapshots
+// at ~15 Hz and advects particles through the latest one with aero_advect.
+// Every visual element derives from these snapshot fields; nothing is
+// decorative animation.
+
+/// info[10] from aero_lbm_live_snapshot, decoded.
+struct LiveSnapshotInfo {
+    var step: Int = 0
+    var stepsTotal: Int = 0
+    var residual: Double = 0
+    var force: Vec3 = .zero        // N, current, body frame (unscaled)
+    var maxVelocity: Double = 0    // m/s, in the snapshot field
+    var state: Int = 0             // 0 running, 1 paused, 2 done, 3 cancelled, 4 diverged
+    var meanDensity: Double = 0
+    var seq: Int = 0               // snapshot sequence number
+    var isTerminal: Bool { state >= 2 }
+}
+
+struct LiveFinishOutput {
+    var ok: Bool                   // false when diverged or cancelled
+    var force: Vec3
+    var moment: Vec3
+    var diag: [Double]             // same layout as aero_lbm diag[8]
+    var cp: [Double]
+}
+
+extension Core {
+    /// Start a live session. Same geometry/domain/source params as
+    /// aero_lbm (dynamic viscosity mu in Pa·s). Returns session id >= 0
+    /// or -1. The solver runs on a core-owned thread.
+    static func lbmLiveStart(handle: Int32, preset: LBMGridPreset,
+                             domain: Vec3, rho: Double,
+                             dynamicViscosityMu: Double,
+                             refArea: Double, steps: Int,
+                             records: [Double]) -> Int32 {
+        let (nx, ny, nz) = preset.dims
+        let nSources = Int32(records.count / 8)
+        return records.withUnsafeBufferPointer { rec in
+            aero_lbm_live_start(handle, Int32(nx), Int32(ny), Int32(nz),
+                                domain.x, domain.y, domain.z,
+                                rho, dynamicViscosityMu, refArea,
+                                Int32(steps), rec.baseAddress, nSources)
+        }
+    }
+
+    /// Snapshot grid dims + domain box [minx,miny,minz,maxx,maxy,maxz]
+    /// (object frame, metres, centred on the mesh centroid).
+    static func lbmLiveDims(id: Int32) -> (dims: (Int, Int, Int), box: [Double])? {
+        var dims = [Int32](repeating: 0, count: 3)
+        var box = [Double](repeating: 0, count: 6)
+        let rc = aero_lbm_live_dims(id, &dims, &box)
+        guard rc == 0, dims[0] > 0, dims[1] > 0, dims[2] > 0 else { return nil }
+        return ((Int(dims[0]), Int(dims[1]), Int(dims[2])), box)
+    }
+
+    /// Copy the latest published snapshot into `field` (resized to
+    /// dims product * 4). Thread-safe in the core (double buffer); never
+    /// blocks the solver beyond a pointer swap. Before the first publish
+    /// the field is all zeros and step is 0. Returns nil on a bad id.
+    static func lbmLiveSnapshot(id: Int32, dims: (Int, Int, Int),
+                                field: inout [Float]) -> LiveSnapshotInfo? {
+        let count = dims.0 * dims.1 * dims.2 * 4
+        if field.count != count {
+            field = [Float](repeating: 0, count: count)
+        }
+        var info = [Double](repeating: 0, count: 10)
+        let rc = field.withUnsafeMutableBufferPointer { buf in
+            aero_lbm_live_snapshot(id, buf.baseAddress, &info)
+        }
+        guard rc == 0 else { return nil }
+        var s = LiveSnapshotInfo()
+        s.step = Int(info[0].rounded())
+        s.stepsTotal = Int(info[1].rounded())
+        s.residual = info[2]
+        s.force = Vec3(x: info[3], y: info[4], z: info[5])
+        s.maxVelocity = info[6]
+        s.state = Int(info[7].rounded())
+        s.meanDensity = info[8]
+        s.seq = Int(info[9].rounded())
+        return s
+    }
+
+    static func lbmLivePause(id: Int32, pause: Bool) {
+        _ = aero_lbm_live_pause(id, pause ? 1 : 0)
+    }
+
+    static func lbmLiveCancel(id: Int32) {
+        _ = aero_lbm_live_cancel(id)
+    }
+
+    /// Join the solver thread, collect final force/moment/diag and the
+    /// optional per-triangle Cp, and free the session. The id is invalid
+    /// after this call. Nonzero core return = diverged or cancelled.
+    static func lbmLiveFinish(id: Int32, triangleCount: Int) -> LiveFinishOutput {
+        var force = [Double](repeating: 0, count: 3)
+        var moment = [Double](repeating: 0, count: 3)
+        var diag = [Double](repeating: 0, count: 8)
+        var cp = [Double](repeating: 0, count: max(triangleCount, 0))
+        let rc = cp.withUnsafeMutableBufferPointer { cpBuf in
+            aero_lbm_live_finish(id, &force, &moment, &diag,
+                                 triangleCount > 0 ? cpBuf.baseAddress : nil)
+        }
+        return LiveFinishOutput(
+            ok: rc == 0,
+            force: Vec3(x: force[0], y: force[1], z: force[2]),
+            moment: Vec3(x: moment[0], y: moment[1], z: moment[2]),
+            diag: diag, cp: cp)
+    }
+
+    /// Advect particles through a snapshot field: RK2 (midpoint) with
+    /// trilinear interpolation in the core. `particles` is n*3 floats
+    /// (xyz, object frame, metres), updated in place. `dt` is seconds,
+    /// display-scaled by the caller; the field itself is real m/s, so
+    /// direction and speed ratios between particles are the field's.
+    /// Particles outside the box or in near-zero velocity stay put.
+    /// Returns the count moved.
+    @discardableResult
+    static func advect(field: [Float], dims: (Int, Int, Int), box: [Double],
+                       particles: inout [Float], dt: Double) -> Int {
+        let n = particles.count / 3
+        guard n > 0, dt > 0, box.count == 6,
+              field.count >= dims.0 * dims.1 * dims.2 * 4 else { return 0 }
+        let dimsArr: [Int32] = [Int32(dims.0), Int32(dims.1), Int32(dims.2)]
+        let moved = field.withUnsafeBufferPointer { f in
+            particles.withUnsafeMutableBufferPointer { p in
+                aero_advect(f.baseAddress, dimsArr, box,
+                            p.baseAddress, Int32(n), dt)
+            }
+        }
+        return Int(moved)
+    }
+}

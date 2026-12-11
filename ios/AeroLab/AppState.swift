@@ -84,6 +84,11 @@ final class AppState: ObservableObject {
                    sweeps staleSweeps: Bool = true,
                    fly staleFly: Bool = true) {
         inputGeneration += 1
+        // A FINAL live field describes the inputs it was run with; any
+        // input change hides it rather than showing it as current. A
+        // running session is untouched (it uses captured inputs and the
+        // generation check marks its results stale on completion).
+        if liveFinal { clearLiveDisplay() }
         if staleResults && results != nil { resultsStale = true }
         if staleSweeps && (!aoaSweep.isEmpty || !speedSweep.isEmpty) { sweepsStale = true }
         if staleFly && flyResult != nil { flyStale = true }
@@ -108,6 +113,32 @@ final class AppState: ObservableObject {
     private(set) var fieldCenter: Vec3 = .zero
     @Published var hasField: Bool = false
 
+    // Live CFD view (v1.3): snapshot-driven particles + slice plane.
+    // See LiveCFD.swift. liveActive = a core live session is running or
+    // paused; liveFinal = particles/slice show the finished snapshot.
+    @Published var liveActive: Bool = false
+    @Published var livePaused: Bool = false
+    @Published var liveFinal: Bool = false
+    @Published var liveStep: Int = 0
+    @Published var liveStepsTotal: Int = 0
+    @Published var liveResidual: Double = 0
+    @Published var liveLift: Double = 0       // N, current snapshot force on wind axes
+    @Published var liveDrag: Double = 0       // N, current snapshot force on wind axes
+    @Published var liveMaxVelocity: Double = 0
+    @Published var liveBox: [Double] = []     // snapshot domain box, metres
+    @Published var liveSliceMin: Double = 0
+    @Published var liveSliceMax: Double = 0
+    @Published var showLiveParticles: Bool = true
+    @Published var liveParticleCount: Double = 3000   // slider value, 500...8000
+    @Published var liveTimeScale: Double = 0.1        // display dt scale, labelled in UI
+    @Published var liveSliceEnabled: Bool = true
+    @Published var liveSliceAxis: LiveSliceAxis = .xy
+    @Published var liveSlicePosition: Double = 0.5    // 0...1 along the normal axis
+    let liveStore = LiveFieldStore()
+    // Internal (not private): LiveCFD.swift's extension drives these.
+    var liveSessionId: Int32 = -1
+    @Published var liveCancelRequested: Bool = false
+
     // Renderer invalidation counters
     private(set) var geometryVersion: Int = 0
     private(set) var colorVersion: Int = 0
@@ -124,7 +155,6 @@ final class AppState: ObservableObject {
     @Published var savedProjects: [String] = []
     @Published var projectStatus: String = ""
 
-    private var progressTimer: Timer? = nil
 
     init() {
         ModelLibrary.ensureFolder(documents: Self.documentsDir)
@@ -385,6 +415,7 @@ final class AppState: ObservableObject {
         flyResult = nil; aoaSweep = []; speedSweep = []; sweepStatus = ""
         triCp = []; triSpeed = []; triPressure = []
         field = []; hasField = false
+        clearLiveDisplay()
         scalarLabel = "Run a solver to colour the model."
         rebuildVertexColors()
         geometryVersion += 1
@@ -540,7 +571,11 @@ final class AppState: ObservableObject {
 
     func cancelRun() {
         LBMProgressBox.shared.requestCancel()
-        runStatus = "Cancelling…"
+        if liveActive {
+            cancelLiveSession()
+        } else {
+            runStatus = "Cancelling…"
+        }
     }
 
     /// Decompose a body-frame force on wind axes using CAPTURED run inputs
@@ -605,6 +640,7 @@ final class AppState: ObservableObject {
         // previous run's map is never shown next to these numbers.
         triCp = []; triSpeed = []; triPressure = []
         field = []; hasField = false
+        clearLiveDisplay()
         scalarLabel = "Level 1 has no surface field — run Level 2 or 3 for colour maps."
         rebuildVertexColors()
         results = r
@@ -690,8 +726,10 @@ final class AppState: ObservableObject {
                     self.runStatus = "Level 2 failed. Panel: \(panelError) VLM: \(vlmError)"
                     return
                 }
-                // Level 2 has no volumetric field: drop old LBM streamlines.
+                // Level 2 has no volumetric field: drop old LBM streamlines
+                // and any final live field from a previous Level 3 run.
                 self.field = []; self.hasField = false
+                self.clearLiveDisplay()
                 r.assumptions = "Incompressible, inviscid potential flow on the surface mesh at the effective wind (environment + airflow sources superposed at the model centre, placement rotation included). IMPORTANT: the panel method has no wake and no Kutta condition, so it cannot produce wing lift — panel lift/Cl are ~0 by construction. Use the VLM Cl/lift in Diagnostics for wing lift; use the panel solve for surface Cp/pressure, especially on non-lifting bodies. Panel drag is pressure drag only; use the drag-buildup total Cd for performance estimates."
                 r.coefficientProvenance = "Cl/Cd from force projected on effective-wind axes; reference area: \(ra.provenance); reference length: \(rl.provenance)."
                 if vlm.ok {
@@ -729,23 +767,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Level 3 via the live session API: the solver runs on a core-owned
+    /// thread, this app pulls snapshots at ~15 Hz for the particle/slice
+    /// view and live readouts, and aero_lbm_live_finish collects the same
+    /// final force/moment/diag/Cp the old blocking aero_lbm returned.
+    /// All inputs are captured before the run starts, exactly as before,
+    /// so editing during the run cannot create hybrid results (the
+    /// generation check marks them stale on completion).
     private func runLevel3() {
         guard meshHandle >= 0, let s = stats else {
             runStatus = "Load a model first."
             return
         }
-        isRunning = true
-        progressFraction = 0
-        progressResidual = 0
-        LBMProgressBox.shared.reset()
         let preset = solver.lbmPreset
-        runStatus = "Running LBM CFD (\(preset.label) \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2), \(solver.lbmSteps) steps)…"
-        progressTimer?.invalidate()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            self.progressFraction = LBMProgressBox.shared.fraction
-            self.progressResidual = LBMProgressBox.shared.residual
-        }
         let handle = meshHandle
         let atm = atmosphere
         let ra = refArea, rl = refLength
@@ -755,7 +789,6 @@ final class AppState: ObservableObject {
         let domain = Vec3(x: max(size.x * 3.0, 1.0),
                           y: max(size.y * 2.2, 1.0),
                           z: max(size.z * 2.2, 1.0))
-        let centroid = s.centroid
         let tc = s.triangleCount
         let mu = atm[3]
         let summary = sourceSummary(weights: sourceWeights)
@@ -779,31 +812,136 @@ final class AppState: ObservableObject {
             records += [cBody.x, cBody.y, cBody.z, dBody.x, dBody.y, dBody.z, src.speed, src.radius / max(placement.scale, 1e-6)]
         }
         if records.isEmpty {
-            isRunning = false
-            runningLevel = 0
-            progressTimer?.invalidate()
             runStatus = "Level 3 needs airflow: environment speed is zero and there are no sources."
             return
         }
+
+        isRunning = true
+        progressFraction = 0
+        progressResidual = 0
+        LBMProgressBox.shared.reset()
+        clearLiveDisplay()
+        liveActive = true
+        liveStep = 0
+        liveStepsTotal = steps
+        liveResidual = 0
+        liveLift = 0
+        liveDrag = 0
+        liveMaxVelocity = 0
+        runStatus = "Running LBM CFD live (\(preset.label) \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2), \(steps) steps) — particles show the solver's own field…"
+        let axes = windAxes(w)
+        let windDir = w.length > 1e-9 ? w.unit : Vec3(x: 1, y: 0, z: 0)
+        let windSpeed = w.length
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let out = Core.lbm(handle: handle, preset: preset, domain: domain,
-                               rho: atm[0], dynamicViscosityMu: mu,
-                               refArea: ra.value, steps: steps,
-                               records: records,
-                               triangleCount: tc, wantField: true)
+            let sessionId = Core.lbmLiveStart(
+                handle: handle, preset: preset, domain: domain,
+                rho: atm[0], dynamicViscosityMu: mu,
+                refArea: ra.value, steps: steps, records: records)
+            guard sessionId >= 0, let dimsBox = Core.lbmLiveDims(id: sessionId) else {
+                let error = Core.lastError
+                if sessionId >= 0 {
+                    // Started but unusable: cancel and join so no solver
+                    // thread or session leaks.
+                    Core.lbmLiveCancel(id: sessionId)
+                    _ = Core.lbmLiveFinish(id: sessionId, triangleCount: 0)
+                }
+                DispatchQueue.main.async {
+                    self.isRunning = false
+                    self.runningLevel = 0
+                    self.clearLiveDisplay()
+                    self.runStatus = "LBM failed to start. \(error)"
+                }
+                return
+            }
+            let dims = dimsBox.dims
+            let box = dimsBox.box
             DispatchQueue.main.async {
-                self.progressTimer?.invalidate()
-                self.progressTimer = nil
+                self.liveSessionId = sessionId
+                self.liveBox = box
+                if self.liveCancelRequested {
+                    // Cancel was pressed before the session id landed.
+                    Core.lbmLiveCancel(id: sessionId)
+                }
+            }
+
+            // Snapshot poll loop (~15 Hz). Each publish updates the
+            // renderer store and the live readouts from the SAME info
+            // block, so picture and numbers always describe one solver
+            // state. The final snapshot is kept for the FINAL field.
+            var field: [Float] = []
+            var lastInfo = LiveSnapshotInfo()
+            var lastField: [Float] = []
+            var lastPublishedSeq: Int? = nil
+            while true {
+                guard let info = Core.lbmLiveSnapshot(id: sessionId,
+                                                      dims: dims,
+                                                      field: &field) else {
+                    break
+                }
+                lastInfo = info
+                lastField = field
+                // Unchanged publish (e.g. while paused): the field on
+                // screen is already this exact snapshot; skip the
+                // republish and slice rebuild. Terminal states always
+                // publish so the final field/readouts land.
+                if info.seq == lastPublishedSeq && !info.isTerminal {
+                    Thread.sleep(forTimeInterval: 1.0 / 15.0)
+                    continue
+                }
+                lastPublishedSeq = info.seq
+                let snapshotField = field
+                self.liveStore.publish(field: snapshotField, dims: dims,
+                                       box: box, info: info, isFinal: false,
+                                       windDir: windDir, windSpeed: windSpeed)
+                DispatchQueue.main.async {
+                    self.liveStep = info.step
+                    self.liveStepsTotal = max(info.stepsTotal, 1)
+                    self.liveResidual = info.residual
+                    self.liveMaxVelocity = info.maxVelocity
+                    // Current force on the CAPTURED wind axes, scaled
+                    // like the final result (placement scale^2).
+                    let f = info.force * scale2
+                    self.liveLift = f.dot(axes.lift)
+                    self.liveDrag = f.dot(axes.drag)
+                    self.progressFraction = info.stepsTotal > 0
+                        ? Double(info.step) / Double(info.stepsTotal) : 0
+                    self.progressResidual = info.residual
+                    self.rebuildLiveSlice()
+                }
+                if info.isTerminal { break }
+                Thread.sleep(forTimeInterval: 1.0 / 15.0)
+            }
+
+            // Join the solver thread and collect final outputs. The
+            // session id is invalid after this call, so stop handing it
+            // to pause/cancel first (they guard on liveSessionId >= 0).
+            self.liveSessionId = -1
+            let out = Core.lbmLiveFinish(id: sessionId, triangleCount: tc)
+            let finalState = lastInfo.state
+            let finalField = lastField
+            let finalInfo = lastInfo
+            DispatchQueue.main.async {
                 self.isRunning = false
                 self.runningLevel = 0
-                if out.cancelled {
-                    self.runStatus = "LBM run cancelled after \(fmt(out.diag[0], 0)) steps. Previous results kept and marked stale."
+                self.liveSessionId = -1
+                let wasCancelled = self.liveCancelRequested || finalState == 3
+                self.liveActive = false
+                self.livePaused = false
+                self.liveCancelRequested = false
+                self.liveStore.setPaused(false)
+                if wasCancelled {
+                    // Clean state: no live/final field, no hybrid result.
+                    // Previous results stay, marked stale (as before).
+                    self.clearLiveDisplay()
+                    self.runStatus = "LBM run cancelled at step \(finalInfo.step) of \(finalInfo.stepsTotal). Previous results kept and marked stale."
                     self.resultsStale = self.results != nil
                     self.bumpLines()
                     return
                 }
-                if !out.ok {
+                if !out.ok && finalState != 4 {
+                    self.clearLiveDisplay()
                     self.runStatus = "LBM failed. \(Core.lastError)"
                     return
                 }
@@ -813,32 +951,38 @@ final class AppState: ObservableObject {
                                        moment: out.moment * scale2 * capturedScale,
                                        wind: w, atm: atm, q: q,
                                        refArea: ra.value, refLength: rl.value)
-                r.solverLabel = "Level 3 — Lattice-Boltzmann D3Q19 CFD (\(preset.label) grid)"
-                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. All airflow sources act spatially and interact in the flow field; placement rotation is applied to wind/source directions. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m centred on the mesh centroid; \(steps) steps."
+                r.solverLabel = "Level 3 — Lattice-Boltzmann D3Q19 CFD (\(preset.label) grid, live view)"
+                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. All airflow sources act spatially and interact in the flow field; placement rotation is applied to wind/source directions. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m centred on the mesh centroid; \(steps) steps. The live/final particle and slice views and the streamline field use the solver's downsampled snapshot grid (\(dims.0)×\(dims.1)×\(dims.2)); forces and Cp are the solver's full-grid outputs."
                 r.coefficientProvenance = "Cl/Cd from LBM force projected on effective-wind axes; reference area: \(ra.provenance); reference length: \(rl.provenance)."
                 r.diagnostics = [
                     "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s",
                     summary,
                     "Steps done: \(fmt(out.diag[0], 0)), residual \(fmt(out.diag[1], 4))",
                     "Max velocity \(fmt(out.diag[4], 2)) m/s, solid cells \(fmt(out.diag[6], 0)), mean density \(fmt(out.diag[7], 4))",
-                    "Grid \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2) = \(preset.cellCount) cells",
+                    "Grid \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2) = \(preset.cellCount) cells; live snapshot grid \(dims.0)×\(dims.1)×\(dims.2)",
                 ]
-                if out.diag[5] != 0 {
+                if out.diag[5] != 0 || finalState == 4 {
                     r.warning = "The LBM run diverged (core flag set). Treat these numbers as unreliable: reduce speed, use a finer grid, or check the mesh is watertight."
                 } else {
                     r.warning = validity
                 }
                 self.results = r
                 self.resultsStale = self.inputGeneration != generation
-                self.field = out.field
-                self.fieldDims = preset.dims
-                self.fieldDomain = domain
-                self.fieldCenter = centroid
-                self.hasField = !out.field.isEmpty
+                // Streamline/scalar field = final snapshot (downsampled).
+                // Box is centred on the mesh centroid in the object frame.
+                self.field = finalField
+                self.fieldDims = dims
+                self.fieldDomain = Vec3(x: box[3] - box[0],
+                                        y: box[4] - box[1],
+                                        z: box[5] - box[2])
+                self.fieldCenter = Vec3(x: (box[0] + box[3]) / 2,
+                                        y: (box[1] + box[4]) / 2,
+                                        z: (box[2] + box[5]) / 2)
+                self.hasField = !finalField.isEmpty
                 if out.cp.count == tc && tc > 0 {
                     self.triCp = out.cp
                     self.sampleFieldScalars()
-                    self.scalarSourceLabel = "Per-triangle Cp sampled from LBM near-surface pressure at the current configuration; velocity/pressure sampled from the LBM field."
+                    self.scalarSourceLabel = "Per-triangle Cp sampled from LBM near-surface pressure at the current configuration; velocity/pressure sampled from the final LBM snapshot field."
                 } else {
                     self.triCp = []; self.triSpeed = []; self.triPressure = []
                     self.scalarLabel = "LBM field available for streamlines; no per-triangle Cp returned."
@@ -846,7 +990,23 @@ final class AppState: ObservableObject {
                 self.rebuildVertexColors()
                 self.lineVersion += 1
                 self.progressFraction = 1
-                self.runStatus = "Level 3 complete."
+                // Keep advecting through the FINAL snapshot, labelled as
+                // such. If inputs changed mid-run the results are stale
+                // and the final field is not shown as current either.
+                if self.resultsStale {
+                    self.clearLiveDisplay()
+                    self.runStatus = "Level 3 complete, but inputs changed during the run — results are STALE."
+                } else {
+                    self.liveStore.publish(field: finalField, dims: dims,
+                                           box: box, info: finalInfo,
+                                           isFinal: true,
+                                           windDir: windDir,
+                                           windSpeed: windSpeed)
+                    self.liveFinal = true
+                    self.liveMaxVelocity = finalInfo.maxVelocity
+                    self.rebuildLiveSlice()
+                    self.runStatus = "Level 3 complete. Viewport shows the FINAL field."
+                }
                 self.section = .results
             }
         }

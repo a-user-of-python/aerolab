@@ -58,6 +58,52 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
   check("sampleField outside -> null",
     Pure.sampleField(f, nx, ny, nz, [8, 4, 4], [0, 0, 0], [99, 0, 0]) === null);
 }
+// --- v1.3 pure helpers: sampleBox / slice / vorticity / seeding ---
+{
+  // Linear field u = x (node values), box [-1,1]^3, dims 9^3: trilinear
+  // interpolation of a linear field is exact at any interior point.
+  const dims = [9, 9, 9], box = [-1, -1, -1, 1, 1, 1];
+  const f = new Float32Array(9 * 9 * 9 * 4);
+  for (let z = 0; z < 9; z++) for (let y = 0; y < 9; y++) for (let x = 0; x < 9; x++) {
+    const i = ((z * 9 + y) * 9 + x) * 4;
+    f[i] = -1 + x / 4; f[i + 3] = 7;
+  }
+  const s = Pure.sampleBox(f, dims, box, [0.3, -0.2, 0.9]);
+  check("sampleBox linear field exact", s && near(s[0], 0.3, 1e-6) && near(s[3], 7, 1e-5),
+    s ? `u=${s[0]} p=${s[3]}` : "null");
+  check("sampleBox outside -> null", Pure.sampleBox(f, dims, box, [2, 0, 0]) === null);
+  // Uniform field u=3,v=4: slice speed = 5 everywhere, vorticity = 0.
+  const fu = new Float32Array(9 * 9 * 9 * 4);
+  for (let i = 0; i < 9 * 9 * 9; i++) { fu[i * 4] = 3; fu[i * 4 + 1] = 4; }
+  const sl = Pure.sliceValues(fu, dims, box, "xz", 0.5, "speed");
+  check("slice uniform speed = 5", sl && near(sl.min, 5, 1e-6) && near(sl.max, 5, 1e-6),
+    sl ? `min=${sl.min} max=${sl.max}` : "null");
+  const sv = Pure.sliceValues(fu, dims, box, "xy", 0.5, "vorticity");
+  check("slice uniform vorticity = 0", sv && sv.max < 1e-9, sv ? `max=${sv.max}` : "null");
+  // Solid-body rotation omega=2 about z: u=-2y, v=2x -> |curl u| = 4.
+  const fr = new Float32Array(9 * 9 * 9 * 4);
+  for (let z = 0; z < 9; z++) for (let y = 0; y < 9; y++) for (let x = 0; x < 9; x++) {
+    const i = ((z * 9 + y) * 9 + x) * 4;
+    fr[i] = -2 * (-1 + y / 4); fr[i + 1] = 2 * (-1 + x / 4);
+  }
+  const w = Pure.vorticityMag(fr, dims, box, [0.1, -0.1, 0]);
+  check("vorticity of solid rotation = 2*omega", w !== null && near(w, 4, 1e-5), `w=${w}`);
+  // Seeding: deterministic rng; wind +x seeds on upstream plane x=-0.92
+  // (box half-extent 1, plane at 92% ), all inside the box.
+  let seed = 12345;
+  const rng = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const pts = Pure.seedParticles(500, box, [1, 0, 0], rng, 0);
+  let inside = true, upstream = true;
+  for (let i = 0; i < 500; i++) {
+    const [x, y, z] = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
+    if (x < -1 || x > 1 || y < -1 || y > 1 || z < -1 || z > 1) inside = false;
+    if (!near(x, -0.92, 1e-6)) upstream = false;
+  }
+  check("seedParticles inside box, upstream plane for +x wind", inside && upstream);
+  const pts2 = Pure.seedParticles(50, box, [-1, 0, 0], rng, 0);
+  check("seedParticles upstream flips with reversed wind",
+    near(pts2[0], 0.92, 1e-6), `x=${pts2[0]}`);
+}
 
 // --- mock-module marshalling test for wrapCore ---
 {
@@ -83,6 +129,33 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
         const inp = M.HEAPF64.subarray(pin / 8, pin / 8 + 12);
         M.HEAPF64.set([2, inp[0] * 9.81, inp[0] * 9.81, 1, 20, 18, 100, 100, 2000, 10, 5.7, 2], pout / 8);
       },
+      // v1.3 live API mocks: record/echo known values for marshalling checks
+      aero_lbm_live_start: (h, nx, ny, nz) => (h === 7 && nx === 48 ? 3 : -1),
+      aero_lbm_live_dims: (id, dp, bp) => {
+        M.HEAPU32.set([16, 8, 8], dp / 4);
+        M.HEAPF64.set([-4, -2, -2, 4, 2, 2], bp / 8);
+        return id === 3 ? 0 : -1;
+      },
+      aero_lbm_live_snapshot: (id, fp, ip) => {
+        for (let i = 0; i < 16 * 8 * 8; i++) M.HEAPF32[fp / 4 + i * 4] = 10;
+        M.HEAPF64.set([120, 600, 1e-4, 5, 2, 0, 31, 0, 1.0, 9], ip / 8);
+        return 0;
+      },
+      aero_lbm_live_pause: () => 0,
+      aero_lbm_live_cancel: () => 0,
+      aero_lbm_live_finish: (id, fp, mp, dp, cp) => {
+        M.HEAPF64.set([5, 2, 0], fp / 8);
+        M.HEAPF64.set([0.1, 0.2, 0.3], mp / 8);
+        M.HEAPF64.set([600, 1e-5, 0.5, 0.1, 31, 0, 1000, 1.0], dp / 8);
+        M.HEAPF64.set([0.25, -0.5], cp / 8);
+        return 0;
+      },
+      aero_advect: (fp, dp, bp, pp, n, dt) => {
+        // mock physics: uniform +x at 10 m/s (marshalling check only;
+        // real-core analytic advect checks are below)
+        for (let i = 0; i < n; i++) M.HEAPF32[pp / 4 + i * 3] += 10 * dt;
+        return n;
+      },
     }[name] || (() => 0)),
   };
   const core = wrapCore(M);
@@ -92,6 +165,28 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
   check("mock: meshData copies", md.vc === 3 && md.tc === 1 && md.positions[3] === 1 && md.indices[2] === 2);
   const fly = core.fly([600, 13, 1.225, 30, 0.5, 0.04, 1.4, 2500, 0.35, 1.3, 0.55, 0.8]);
   check("mock: fly marshalling", fly[0] === 2 && near(fly[3], 1, 1e-12));
+  // v1.3 live marshalling
+  const id = core.lbmLiveStart(7, { nx: 48, ny: 32, nz: 32, dom: [12, 8, 8],
+    rho: 1.225, mu: 1.8e-5, refArea: 7, steps: 600,
+    sources: new Float64Array([0, 0, 0, 1, 0, 0, 30, 0]) });
+  check("mock: liveStart id", id === 3);
+  const dims = core.lbmLiveDims(id);
+  check("mock: liveDims dims+box", dims.rc === 0 &&
+    dims.dims.join() === "16,8,8" && dims.box[0] === -4 && dims.box[5] === 2);
+  const snap = core.lbmLiveSnapshot(id, 16 * 8 * 8 * 4);
+  check("mock: liveSnapshot info+field", snap.rc === 0 && snap.info[0] === 120 &&
+    snap.info[1] === 600 && snap.info[7] === 0 && snap.info[9] === 9 &&
+    snap.field[0] === 10 && snap.field.length === 16 * 8 * 8 * 4);
+  check("mock: livePause/cancel rc", core.lbmLivePause(id, true) === 0 &&
+    core.lbmLiveCancel(id) === 0);
+  const fin = core.lbmLiveFinish(id, 2);
+  check("mock: liveFinish layouts", fin.rc === 0 && fin.force[0] === 5 &&
+    fin.moment[2] === 0.3 && fin.diag[0] === 600 && fin.cp[1] === -0.5);
+  const parts = new Float32Array([0, 0, 0, 1, 2, 3]);
+  const moved = core.advect(new Float32Array(16 * 8 * 8 * 4), [16, 8, 8],
+    [-4, -2, -2, 4, 2, 2], parts, 0.1);
+  check("mock: advect marshalling (in-place update, moved count)",
+    moved === 2 && near(parts[0], 1, 1e-6) && near(parts[3], 2, 1e-6));
 }
 
 // --- real WASM core, if built ---
@@ -124,6 +219,19 @@ console.log(failures ? `\n${failures} FAILURE(S)` : "\nPage-logic checks all pas
 const require = createRequire(import.meta.url);
 const createAeroCore = require(coreJs);
 const M = await createAeroCore();
+// Loud failure on a stale core (same rule as the page): a wasm without
+// the v1.3 live symbols must fail here, not silently skip the live gates.
+for (const sym of ["_aero_lbm_live_start", "_aero_lbm_live_dims",
+    "_aero_lbm_live_snapshot", "_aero_lbm_live_pause", "_aero_lbm_live_cancel",
+    "_aero_lbm_live_finish", "_aero_advect"]) {
+  check(`core exports ${sym.slice(1)}`, typeof M[sym] === "function",
+    typeof M[sym] === "function" ? "" :
+      "STALE CORE — rebuild with web/build_wasm.sh (core must implement the v1.3 live API)");
+}
+if (failures) {
+  console.log(`\n${failures} FAILURE(S) — stale core, real-core checks aborted.`);
+  process.exit(1);
+}
 const core = wrapCore(M);
 console.log("\nReal core:", core.version());
 const isa = core.isa(0);
@@ -251,6 +359,127 @@ check("fly verdict sane", fly[0] >= 0 && fly[0] <= 5 && fly[2] > 5000,
   const qHalfRho=core.basic(isa[0]/2,20,isa[3],isa[4],1,1,0,0)[0];
   check("Level 1 scaling: q x4 at 2x speed, x0.5 at half density",
     near(q2/q1,4,1e-6)&&near(qHalfRho/q1,0.5,1e-6),`q=${q1.toFixed(1)}->${q2.toFixed(1)}`);
+}
+// --- v1.3 aero_advect analytic gates (independent expected values) ---
+{
+  const dims = [16, 8, 8], box = [-4, -2, -2, 4, 2, 2], n = 16 * 8 * 8;
+  // Uniform field u=10: exact displacement dx = u*dt (RK2 + trilinear are
+  // both exact for a constant field).
+  const fu = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) fu[i * 4] = 10;
+  const p1 = new Float32Array([0, 0.5, -0.5, -3, 0, 0]);
+  const moved1 = core.advect(fu, dims, box, p1, 0.1);
+  check("advect uniform field: exact displacement",
+    moved1 === 2 && near(p1[0], 1, 1e-5) && near(p1[1], 0.5, 1e-6) &&
+    near(p1[3], -2, 1e-5), `p=[${p1}] moved=${moved1}`);
+  // Zero field: no motion, moved = 0.
+  const p2 = new Float32Array([0, 0, 0, 1, 1, 1]);
+  const moved2 = core.advect(new Float32Array(n * 4), dims, box, p2, 0.1);
+  check("advect zero field: no motion",
+    moved2 === 0 && p2[0] === 0 && p2[3] === 1, `moved=${moved2}`);
+  // Outside the box: stays put; inside neighbour still moves.
+  const p3 = new Float32Array([100, 0, 0, 0, 0, 0]);
+  const moved3 = core.advect(fu, dims, box, p3, 0.1);
+  check("advect outside box: stays put",
+    moved3 === 1 && p3[0] === 100 && near(p3[3], 1, 1e-5), `moved=${moved3}`);
+  // Solid-body rotation omega=1 about z (u=-y, v=x at nodes; trilinear
+  // interpolation of this linear field is exact). 100 steps of dt=0.01
+  // from (1,0,0) must land on the analytic orbit at angle 1 rad.
+  // RK2 truncation at omega*dt=0.01 is ~1e-4 rad; tolerance 2e-3.
+  const fr = new Float32Array(n * 4);
+  for (let z = 0; z < 8; z++) for (let y = 0; y < 8; y++) for (let x = 0; x < 16; x++) {
+    const i = ((z * 8 + y) * 16 + x) * 4;
+    const px = -4 + x * (8 / 15), py = -2 + y * (4 / 7);
+    fr[i] = -py; fr[i + 1] = px;
+  }
+  const p4 = new Float32Array([1, 0, 0]);
+  const buf = core.makeAdvectBuffer(fr.length, 1);
+  buf.setField(fr);
+  for (let s = 0; s < 100; s++) buf.advect(dims, box, p4, 0.01);
+  buf.dispose();
+  const ang = Math.atan2(p4[1], p4[0]), rad = Math.hypot(p4[0], p4[1]);
+  check("advect rotation: analytic orbit angle/radius",
+    near(ang, 1, 2e-3) && near(rad, 1, 2e-3) && near(p4[2], 0, 1e-6),
+    `angle=${ang.toFixed(5)} radius=${rad.toFixed(5)} p=[${p4}]`);
+}
+// --- v1.3 live session gates (pthread build: solver on core thread) ---
+{
+  const mtJs = path.join(root, "docs/aerocore-mt.js");
+  check("pthread build docs/aerocore-mt.js exists", existsSync(mtJs),
+    existsSync(mtJs) ? "" :
+      "build_wasm.sh must produce it — the live session thread cannot run in the single-threaded build");
+  if (existsSync(mtJs)) {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const createMt = require(mtJs);
+    const coreMt = wrapCore(await createMt());
+    const h = coreMt.meshSample("sphere", 3);
+    check("live: sphere loads (MT core)", h >= 0, h < 0 ? coreMt.lastError() : "");
+    const tc = h >= 0 ? coreMt.meshData(h).tc : 0;
+    const id = h >= 0 ? coreMt.lbmLiveStart(h, { nx: 48, ny: 32, nz: 32,
+      dom: [12, 8, 8], rho: isa[0], mu: isa[3],
+      refArea: Math.PI * 1.5 * 1.5, steps: 600,
+      sources: new Float64Array([0, 0, 0, 1, 0, 0, 30, 0]) }) : -1;
+    check("live: session starts", id >= 0, id < 0 ? coreMt.lastError() : `id=${id}`);
+    if (id >= 0) {
+      const d = coreMt.lbmLiveDims(id);
+      const nFloats = d.dims[0] * d.dims[1] * d.dims[2] * 4;
+      check("live: dims/box sane", d.rc === 0 && d.dims.every(x => x > 0 && x <= 64) &&
+        d.box[3] > d.box[0] && d.box[4] > d.box[1] && d.box[5] > d.box[2],
+        `dims=${d.dims} box=${d.box.map(x => +x.toFixed(2))}`);
+      const pollUntil = async (pred, deadlineMs) => {
+        const t0 = Date.now(); let snap = null;
+        while (Date.now() - t0 < deadlineMs) {
+          snap = coreMt.lbmLiveSnapshot(id, nFloats);
+          if (snap.rc === 0 && pred(snap)) return snap;
+          await sleep(50);
+        }
+        return snap;
+      };
+      const a = await pollUntil(s => s.info[0] >= 50, 30000);
+      check("live: snapshot step advances (core thread running)",
+        !!a && a.info[0] >= 50,
+        a ? `step=${a.info[0]} state=${a.info[7]} seq=${a.info[9]}` : "no snapshot");
+      if (a && a.info[0] >= 50) {
+        const b = await pollUntil(s => s.info[0] >= a.info[0] + 50, 30000);
+        let maxDiff = 0;
+        if (b) for (let i = 0; i < nFloats; i++)
+          maxDiff = Math.max(maxDiff, Math.abs(b.field[i] - a.field[i]));
+        check("live: snapshot field differs between steps (real solver state)",
+          !!b && b.info[0] > a.info[0] && maxDiff > 0 && b.info[9] > a.info[9],
+          b ? `step ${a.info[0]}->${b.info[0]} maxDiff=${maxDiff.toExponential(2)}` : "no second snapshot");
+        check("live: snapshot force finite",
+          !!b && [b.info[3], b.info[4], b.info[5], b.info[6]].every(Number.isFinite),
+          b ? `force=[${b.info.slice(3, 6).map(x => x.toFixed(1))}] maxV=${b.info[6].toFixed(1)}` : "");
+        // Pause gate: two snapshots while paused byte-identical, step frozen.
+        coreMt.lbmLivePause(id, true);
+        await sleep(400);
+        const p1 = coreMt.lbmLiveSnapshot(id, nFloats);
+        await sleep(400);
+        const p2 = coreMt.lbmLiveSnapshot(id, nFloats);
+        let identical = p1.field.length === p2.field.length;
+        if (identical) for (let i = 0; i < nFloats; i++)
+          if (p1.field[i] !== p2.field[i]) { identical = false; break; }
+        check("live: pause freezes step + field byte-identical",
+          p1.info[0] === p2.info[0] && identical && Math.round(p2.info[7]) === 1,
+          `step=${p1.info[0]}->${p2.info[0]} state=${p2.info[7]} identical=${identical}`);
+        coreMt.lbmLivePause(id, false);
+        const done = await pollUntil(s => Math.round(s.info[7]) === 2, 120000);
+        check("live: resume runs to done", !!done && Math.round(done.info[7]) === 2,
+          done ? `step=${done.info[0]}/${done.info[1]} state=${done.info[7]}` : "timeout");
+        const fin = coreMt.lbmLiveFinish(id, tc);
+        check("live: finish rc=0, drag +x, diag/cp finite",
+          fin.rc === 0 && fin.force[0] > 0 &&
+          [...fin.force, ...fin.moment, ...fin.diag].every(Number.isFinite) &&
+          fin.cp.every(Number.isFinite) && fin.diag[6] > 0,
+          `rc=${fin.rc} force=${fin.force.map(x => x.toFixed(1))} Cd=${fin.diag[2].toFixed(3)} solid=${fin.diag[6]}`);
+      } else {
+        coreMt.lbmLiveCancel(id);
+        // Do not finish(): joining a thread that never ran could hang the
+        // suite; the failure above already names the threading problem.
+      }
+    }
+    if (h >= 0) coreMt.meshFree(h);
+  }
 }
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nAll checks passed (page logic + real WASM core).");
 process.exit(failures ? 1 : 0);

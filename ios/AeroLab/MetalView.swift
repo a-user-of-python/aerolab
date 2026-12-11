@@ -69,6 +69,17 @@ struct MeshUniforms {
 struct LineUniforms {
     var mvp: float4x4
 }
+struct ParticleUniforms {
+    var mvp: float4x4
+    var pointSize: Float
+    var alpha: Float
+    var pad: SIMD2<Float>
+}
+struct SliceUniforms {
+    var mvp: float4x4
+    var opacity: Float
+    var pad: SIMD3<Float>
+}
 
 // MARK: - SwiftUI wrapper
 
@@ -164,7 +175,24 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var queue: MTLCommandQueue?
     private var meshPipeline: MTLRenderPipelineState?
     private var linePipeline: MTLRenderPipelineState?
+    private var particlePipeline: MTLRenderPipelineState?
+    private var slicePipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    private var blendDepthState: MTLDepthStencilState?  // test, no write
+
+    // Live CFD particles (v1.3). Positions are body-frame metres,
+    // advected through the latest solver snapshot by aero_advect.
+    private let maxParticles = 8000
+    private var particleBuffer: MTLBuffer?
+    private var trailBuffer: MTLBuffer?
+    private var particlePos: [Float] = []    // xyz per particle
+    private var particlePrev: [Float] = []   // previous frame, for trails
+    private var particleAge: [Double] = []   // field-seconds since seeding
+    private var particleStuck: [Double] = [] // real seconds in near-zero flow
+    private var particlesSeeded = false
+    private var lastDrawTime: Double = 0
+    private var sliceTexture: MTLTexture?
+    private var sliceTextureVersion: Int = -1
 
     private var vertexBuffer: MTLBuffer?
     private var indexBuffer: MTLBuffer?
@@ -203,6 +231,42 @@ final class Renderer: NSObject, MTKViewDelegate {
         ds.depthCompareFunction = .less
         ds.isDepthWriteEnabled = true
         depthState = dev.makeDepthStencilState(descriptor: ds)
+
+        // Live CFD pipelines: alpha-blended, depth-tested, no depth write
+        // so particles/slice composite over the mesh without occluding
+        // each other.
+        func blendedPipeline(vertex: String, fragment: String) -> MTLRenderPipelineState? {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = lib.makeFunction(name: vertex)
+            desc.fragmentFunction = lib.makeFunction(name: fragment)
+            desc.colorAttachments[0].pixelFormat = view.colorPixelFormat
+            desc.colorAttachments[0].isBlendingEnabled = true
+            desc.colorAttachments[0].rgbBlendOperation = .add
+            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            desc.colorAttachments[0].alphaBlendOperation = .add
+            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            desc.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+            return try? dev.makeRenderPipelineState(descriptor: desc)
+        }
+        particlePipeline = blendedPipeline(vertex: "particle_vertex",
+                                           fragment: "particle_fragment")
+        slicePipeline = blendedPipeline(vertex: "slice_vertex",
+                                        fragment: "slice_fragment")
+        let bds = MTLDepthStencilDescriptor()
+        bds.depthCompareFunction = .less
+        bds.isDepthWriteEnabled = false
+        blendDepthState = dev.makeDepthStencilState(descriptor: bds)
+
+        // Preallocated particle/trail buffers (position+colour per vertex;
+        // trails are one segment per particle).
+        particleBuffer = dev.makeBuffer(
+            length: maxParticles * 6 * MemoryLayout<Float>.size,
+            options: .storageModeShared)
+        trailBuffer = dev.makeBuffer(
+            length: maxParticles * 12 * MemoryLayout<Float>.size,
+            options: .storageModeShared)
     }
 
     // Interleaved: position(3) normal(3) color(3)
@@ -349,7 +413,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         // Streamlines through the LBM field.
-        if state.showStreamlines && state.hasField && !state.resultsStale {
+        if state.showStreamlines && state.hasField && !state.resultsStale
+            && !state.liveActive && !state.liveFinal {
             for line in state.streamlines() {
                 for i in 1..<line.count {
                     let speed = state.sampleField(at: line[i])?.velocity.length
@@ -377,6 +442,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         parts.append("\(w.x),\(w.y),\(w.z)")
         parts.append(state.showStreamlines ? "sl1" : "sl0")
         parts.append(state.hasField ? "f1" : "f0")
+        parts.append(state.liveActive ? "live1" : "live0")
+        parts.append(state.liveFinal ? "fin1" : "fin0")
         parts.append(state.resultsStale ? "stale1" : "stale0")
         parts.append("\(state.placement.position.x),\(state.placement.position.y),\(state.placement.position.z),\(state.placement.rotationDeg.x),\(state.placement.rotationDeg.y),\(state.placement.rotationDeg.z),\(state.placement.scale)")
         parts.append("\(state.environment.speed)")
@@ -477,6 +544,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
+        drawLiveCFD(enc: enc, view: view, bodyMvp: mvp)
+
         if let pipeline = linePipeline, let lb = lineBuffer, lineVertexCount > 0 {
             enc.setRenderPipelineState(pipeline)
             var uniforms = LineUniforms(mvp: lineMvp)
@@ -488,6 +557,352 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+}
+
+
+// MARK: - Live CFD rendering (particles + slice, from solver snapshots)
+
+extension Renderer {
+    /// Draw the velocity slice plane and the advected particles for the
+    /// latest snapshot. Called every frame; when paused, particles are
+    /// NOT advected, aged or reseeded — the picture is exactly frozen.
+    /// On the FINAL field the same advection continues through the final
+    /// snapshot (steady field), which the UI labels FINAL.
+    fileprivate func drawLiveCFD(enc: MTLRenderCommandEncoder, view: MTKView,
+                                 bodyMvp: float4x4) {
+        let now = Date().timeIntervalSinceReferenceDate
+        let dtReal = lastDrawTime > 0 ? min(max(now - lastDrawTime, 0), 0.05) : 0
+        lastDrawTime = now
+
+        guard state.liveActive || state.liveFinal,
+              let frame = state.liveStore.frame(), frame.hasField else {
+            particlesSeeded = false
+            return
+        }
+
+        // Slice plane first (translucent), particles over it.
+        if state.liveSliceEnabled, let slice = frame.slice,
+           let pipeline = slicePipeline {
+            if slice.version != sliceTextureVersion, let dev = device,
+               slice.width > 0, slice.height > 0,
+               slice.bytes.count >= slice.width * slice.height * 4 {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm, width: slice.width,
+                    height: slice.height, mipmapped: false)
+                desc.usage = .shaderRead
+                desc.storageMode = .shared
+                if let tex = dev.makeTexture(descriptor: desc) {
+                    slice.bytes.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            tex.replace(
+                                region: MTLRegionMake2D(0, 0, slice.width, slice.height),
+                                mipmapLevel: 0, withBytes: base,
+                                bytesPerRow: slice.width * 4)
+                        }
+                    }
+                    sliceTexture = tex
+                    sliceTextureVersion = slice.version
+                }
+            }
+            if let tex = sliceTexture {
+                let verts = sliceQuadVertices(frame: frame, slice: slice)
+                enc.setDepthStencilState(blendDepthState)
+                enc.setRenderPipelineState(pipeline)
+                var uniforms = SliceUniforms(mvp: bodyMvp, opacity: 0.55,
+                                             pad: SIMD3<Float>(0, 0, 0))
+                verts.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        enc.setVertexBytes(base, length: raw.count, index: 0)
+                    }
+                }
+                enc.setVertexBytes(&uniforms,
+                                   length: MemoryLayout<SliceUniforms>.stride,
+                                   index: 1)
+                enc.setFragmentBytes(&uniforms,
+                                     length: MemoryLayout<SliceUniforms>.stride,
+                                     index: 1)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0,
+                                   vertexCount: verts.count / 5)
+            }
+        }
+
+        guard state.showLiveParticles else {
+            enc.setDepthStencilState(depthState)
+            return
+        }
+        let count = updateParticles(frame: frame, dtReal: dtReal)
+        guard count > 0 else {
+            enc.setDepthStencilState(depthState)
+            return
+        }
+
+        // Short trails: previous position -> current position, dimmed.
+        if let pipeline = linePipeline, let tb = trailBuffer {
+            enc.setDepthStencilState(blendDepthState)
+            enc.setRenderPipelineState(pipeline)
+            var uniforms = LineUniforms(mvp: bodyMvp)
+            enc.setVertexBuffer(tb, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms,
+                               length: MemoryLayout<LineUniforms>.stride,
+                               index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0,
+                               vertexCount: count * 2)
+        }
+        if let pipeline = particlePipeline, let pb = particleBuffer {
+            enc.setDepthStencilState(blendDepthState)
+            enc.setRenderPipelineState(pipeline)
+            let pointSize = max(5, min(12, Float(view.drawableSize.height) / 160))
+            var uniforms = ParticleUniforms(
+                mvp: bodyMvp, pointSize: pointSize, alpha: 0.92,
+                pad: SIMD2<Float>(0, 0))
+            enc.setVertexBuffer(pb, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms,
+                               length: MemoryLayout<ParticleUniforms>.stride,
+                               index: 1)
+            enc.setFragmentBytes(&uniforms,
+                                 length: MemoryLayout<ParticleUniforms>.stride,
+                                 index: 1)
+            enc.drawPrimitives(type: .point, vertexStart: 0,
+                               vertexCount: count)
+        }
+        enc.setDepthStencilState(depthState)
+    }
+
+    /// Slice quad in body-frame metres (position xyz + uv per vertex).
+    /// uv (0,0) is the top-left of the CPU-cut image: largest in-plane
+    /// vertical, smallest in-plane horizontal (see rebuildLiveSlice).
+    fileprivate func sliceQuadVertices(frame: LiveFieldStore.Frame,
+                                       slice: LiveSliceImage) -> [Float] {
+        let b = frame.box
+        let pos = Float(min(max(slice.position, 0), 1))
+        func lerp(_ lo: Double, _ hi: Double) -> Float {
+            Float(lo) + pos * Float(hi - lo)
+        }
+        // Corners: top-left, top-right, bottom-left, bottom-right.
+        let tl: (Float, Float, Float)
+        let tr: (Float, Float, Float)
+        let bl: (Float, Float, Float)
+        let br: (Float, Float, Float)
+        switch slice.axis {
+        case .xy:
+            let z = lerp(b[2], b[5])
+            tl = (Float(b[0]), Float(b[4]), z)
+            tr = (Float(b[3]), Float(b[4]), z)
+            bl = (Float(b[0]), Float(b[1]), z)
+            br = (Float(b[3]), Float(b[1]), z)
+        case .xz:
+            let y = lerp(b[1], b[4])
+            tl = (Float(b[0]), y, Float(b[5]))
+            tr = (Float(b[3]), y, Float(b[5]))
+            bl = (Float(b[0]), y, Float(b[2]))
+            br = (Float(b[3]), y, Float(b[2]))
+        case .yz:
+            let x = lerp(b[0], b[3])
+            tl = (x, Float(b[4]), Float(b[2]))
+            tr = (x, Float(b[4]), Float(b[5]))
+            bl = (x, Float(b[1]), Float(b[2]))
+            br = (x, Float(b[1]), Float(b[5]))
+        }
+        func v(_ c: (Float, Float, Float), _ u: Float, _ w: Float) -> [Float] {
+            [c.0, c.1, c.2, u, w]
+        }
+        return v(tl, 0, 0) + v(tr, 1, 0) + v(bl, 0, 1)
+            + v(bl, 0, 1) + v(tr, 1, 0) + v(br, 1, 1)
+    }
+
+    /// Nearest-cell speed magnitude from the snapshot field (m/s).
+    fileprivate func snapshotSpeed(frame: LiveFieldStore.Frame,
+                                   x: Float, y: Float, z: Float) -> Double {
+        let (nx, ny, nz) = frame.dims
+        let b = frame.box
+        func index(_ value: Float, _ lo: Double, _ hi: Double, _ n: Int) -> Int {
+            guard hi > lo else { return 0 }
+            let f = (Double(value) - lo) / (hi - lo) * Double(n - 1)
+            return min(max(Int(f.rounded()), 0), n - 1)
+        }
+        let ix = index(x, b[0], b[3], nx)
+        let iy = index(y, b[1], b[4], ny)
+        let iz = index(z, b[2], b[5], nz)
+        let idx = ((iz * ny + iy) * nx + ix) * 4
+        guard idx + 2 < frame.field.count else { return 0 }
+        let a = Double(frame.field[idx])
+        let c = Double(frame.field[idx + 1])
+        let d = Double(frame.field[idx + 2])
+        return (a * a + c * c + d * d).squareRoot()
+    }
+
+    /// Random point in the domain box. Upstream seeds sit on a plane
+    /// facing the effective wind near the inflow side of the box;
+    /// initial seeds are distributed through the volume so the flow is
+    /// visible immediately instead of filling in from one plane.
+    fileprivate func seedPoint(frame: LiveFieldStore.Frame,
+                               upstream: Bool) -> Vec3 {
+        let b = frame.box
+        let center = Vec3(x: (b[0] + b[3]) / 2, y: (b[1] + b[4]) / 2,
+                          z: (b[2] + b[5]) / 2)
+        let windDir = frame.windDir.length > 1e-9
+            ? frame.windDir.unit : Vec3(x: 1, y: 0, z: 0)
+        var u = windDir.cross(Vec3(x: 0, y: 0, z: 1))
+        if u.length < 1e-6 { u = windDir.cross(Vec3(x: 0, y: 1, z: 0)) }
+        u = u.unit
+        let v = windDir.cross(u).unit
+        var loW = Double.greatestFiniteMagnitude, hiW = -Double.greatestFiniteMagnitude
+        var loU = Double.greatestFiniteMagnitude, hiU = -Double.greatestFiniteMagnitude
+        var loV = Double.greatestFiniteMagnitude, hiV = -Double.greatestFiniteMagnitude
+        for cx in [b[0], b[3]] {
+            for cy in [b[1], b[4]] {
+                for cz in [b[2], b[5]] {
+                    let corner = Vec3(x: cx, y: cy, z: cz)
+                    loW = min(loW, corner.dot(windDir)); hiW = max(hiW, corner.dot(windDir))
+                    loU = min(loU, corner.dot(u)); hiU = max(hiU, corner.dot(u))
+                    loV = min(loV, corner.dot(v)); hiV = max(hiV, corner.dot(v))
+                }
+            }
+        }
+        func rand(_ lo: Double, _ hi: Double) -> Double {
+            lo + Double.random(in: 0...1) * (hi - lo)
+        }
+        for _ in 0..<8 {
+            let along = upstream
+                ? rand(loW + 0.02 * (hiW - loW), loW + 0.05 * (hiW - loW))
+                : rand(loW, hiW)
+            let pu = rand(loU + 0.02 * (hiU - loU), hiU - 0.02 * (hiU - loU))
+            let pv = rand(loV + 0.02 * (hiV - loV), hiV - 0.02 * (hiV - loV))
+            let p = center
+                + windDir * (along - center.dot(windDir))
+                + u * (pu - center.dot(u))
+                + v * (pv - center.dot(v))
+            if p.x >= b[0], p.x <= b[3], p.y >= b[1], p.y <= b[4],
+               p.z >= b[2], p.z <= b[5] {
+                return p
+            }
+        }
+        // Fallback: clamp the centre-plane point into the box.
+        let along = upstream ? loW + 0.03 * (hiW - loW) : center.dot(windDir)
+        var p = center + windDir * (along - center.dot(windDir))
+        p.x = min(max(p.x, b[0]), b[3])
+        p.y = min(max(p.y, b[1]), b[4])
+        p.z = min(max(p.z, b[2]), b[5])
+        return p
+    }
+
+    fileprivate func reseed(frame: LiveFieldStore.Frame, index i: Int,
+                            upstream: Bool) {
+        let p = seedPoint(frame: frame, upstream: upstream)
+        particlePos[i * 3] = Float(p.x)
+        particlePos[i * 3 + 1] = Float(p.y)
+        particlePos[i * 3 + 2] = Float(p.z)
+        // No trail streak from the old position to the seed point.
+        particlePrev[i * 3] = Float(p.x)
+        particlePrev[i * 3 + 1] = Float(p.y)
+        particlePrev[i * 3 + 2] = Float(p.z)
+        particleAge[i] = 0
+        particleStuck[i] = 0
+    }
+
+    /// Advect (unless paused), reseed, colour and upload particles.
+    /// Returns the particle count drawn. Advection is aero_advect
+    /// through the latest snapshot with dt = real frame time x the
+    /// labelled display time scale; the field is real m/s.
+    fileprivate func updateParticles(frame: LiveFieldStore.Frame,
+                                     dtReal: Double) -> Int {
+        let desired = min(max(Int(state.liveParticleCount.rounded()), 1),
+                          maxParticles)
+        if !particlesSeeded || particlePos.count != desired * 3 {
+            particlePos = [Float](repeating: 0, count: desired * 3)
+            particlePrev = [Float](repeating: 0, count: desired * 3)
+            particleAge = [Double](repeating: 0, count: desired)
+            particleStuck = [Double](repeating: 0, count: desired)
+            for i in 0..<desired {
+                reseed(frame: frame, index: i, upstream: false)
+                // Stagger ages so reseeds do not happen in lockstep.
+                particleAge[i] = Double.random(in: 0...1)
+            }
+            particlesSeeded = true
+        }
+
+        if !frame.paused {
+            particlePrev = particlePos
+            let dtDisplay = dtReal * state.liveTimeScale
+            if dtDisplay > 0 {
+                Core.advect(field: frame.field, dims: frame.dims,
+                            box: frame.box, particles: &particlePos,
+                            dt: dtDisplay)
+            }
+            let b = frame.box
+            let diag = ((b[3] - b[0]) * (b[3] - b[0])
+                + (b[4] - b[1]) * (b[4] - b[1])
+                + (b[5] - b[2]) * (b[5] - b[2])).squareRoot()
+            let maxAge = min(max(diag / max(frame.windSpeed, 0.5) * 3, 0.5), 30)
+            for i in 0..<desired {
+                particleAge[i] += dtDisplay
+                let x = particlePos[i * 3]
+                let y = particlePos[i * 3 + 1]
+                let z = particlePos[i * 3 + 2]
+                let outside = Double(x) < b[0] || Double(x) > b[3]
+                    || Double(y) < b[1] || Double(y) > b[4]
+                    || Double(z) < b[2] || Double(z) > b[5]
+                if outside || particleAge[i] > maxAge {
+                    reseed(frame: frame, index: i, upstream: true)
+                    continue
+                }
+                // Stuck in solid / stagnation: near-zero snapshot speed
+                // for a sustained real-time interval. Only once the
+                // solver has published a real field (maxVelocity > 0),
+                // so the initial zero snapshot causes no churn.
+                if frame.maxVelocity > 0.1 {
+                    let speed = snapshotSpeed(frame: frame, x: x, y: y, z: z)
+                    if speed < max(0.02, 0.002 * frame.maxVelocity) {
+                        particleStuck[i] += dtReal
+                        if particleStuck[i] > 2.0 {
+                            reseed(frame: frame, index: i, upstream: true)
+                        }
+                    } else {
+                        particleStuck[i] = 0
+                    }
+                }
+            }
+        } else {
+            // Paused: trails collapse onto the frozen positions.
+            particlePrev = particlePos
+        }
+
+        // Colour by local snapshot speed, legend 0...maxVelocity m/s.
+        var pointVerts = [Float]()
+        pointVerts.reserveCapacity(desired * 6)
+        var trailVerts = [Float]()
+        trailVerts.reserveCapacity(desired * 12)
+        let scale = frame.maxVelocity > 1e-9 ? frame.maxVelocity : 1
+        for i in 0..<desired {
+            let x = particlePos[i * 3]
+            let y = particlePos[i * 3 + 1]
+            let z = particlePos[i * 3 + 2]
+            let speed = snapshotSpeed(frame: frame, x: x, y: y, z: z)
+            let c = colorMap(speed / scale)
+            pointVerts += [x, y, z, Float(c.0), Float(c.1), Float(c.2)]
+            trailVerts += [particlePrev[i * 3], particlePrev[i * 3 + 1],
+                           particlePrev[i * 3 + 2],
+                           Float(c.0 * 0.55), Float(c.1 * 0.55),
+                           Float(c.2 * 0.55)]
+            trailVerts += [x, y, z, Float(c.0), Float(c.1), Float(c.2)]
+        }
+        if let pb = particleBuffer {
+            pointVerts.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    pb.contents().copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+        if let tb = trailBuffer {
+            trailVerts.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    tb.contents().copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+        return desired
     }
 }
 

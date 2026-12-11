@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
 # Build the shared C++ core to WebAssembly for the AeroLab web app.
-# Output: docs/aerocore.js + docs/aerocore.wasm (GitHub Pages serves docs/).
+# Outputs in docs/ (GitHub Pages serves docs/):
+#   aerocore.js  + aerocore.wasm   single-threaded build (main thread + fallback)
+#   aerocore-mt.js + aerocore-mt.wasm  pthread build (live LBM session worker)
+#
+# Why two builds: the v1.3 live CFD view uses aero_lbm_live_*, where the
+# solver runs on a core-owned thread and the UI pulls snapshots. Under
+# Emscripten a real thread needs -pthread + SharedArrayBuffer, which
+# browsers only expose on cross-origin-isolated pages. GitHub Pages cannot
+# set COOP/COEP headers, so docs/coi.js (a service worker) injects them
+# client-side; when isolation is unavailable the page falls back to the
+# single-threaded build and the blocking aero_lbm worker run, and says so.
+# The pthread build must NOT be the only build: without SharedArrayBuffer
+# it fails to instantiate at all, which would kill the whole app.
 #
 # Requires Emscripten (emcc) on PATH, or EMSDK set to an emsdk checkout.
-# The core uses std::thread, so pthreads are enabled; that needs
-# SharedArrayBuffer, which browsers only expose on cross-origin-isolated
-# pages. GitHub Pages cannot set COOP/COEP headers, so the default build is
-# SINGLE-THREADED (-pthread off): std::thread still compiles/links under
-# Emscripten but threads run cooperatively/fail to spawn depending on use.
-# Set AEROLAB_PTHREADS=1 only if you serve docs/ with COOP/COEP headers.
+# AEROLAB_SKIP_MT=1 skips the pthread build (live view then always falls
+# back). AEROLAB_PTHREADS=1 is accepted for compatibility; the pthread
+# build is now always produced as aerocore-mt.* instead of replacing the
+# single-threaded one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -38,28 +48,34 @@ EXPORTS='["_aero_version","_aero_last_error","_aero_isa","_aero_basic",
 "_aero_mesh_load","_aero_mesh_sample","_aero_mesh_free","_aero_mesh_vertex_count",
 "_aero_mesh_triangle_count","_aero_mesh_copy","_aero_mesh_stats","_aero_panel",
 "_aero_vlm","_aero_effective_wind","_aero_wind_angles","_aero_vlm_wind","_aero_sweep","_aero_lifting_line","_aero_section","_aero_drag_buildup","_aero_lbm",
-"_aero_rigid_step","_aero_fly","_malloc","_free"]'
+"_aero_lbm_live_start","_aero_lbm_live_dims","_aero_lbm_live_snapshot",
+"_aero_lbm_live_pause","_aero_lbm_live_cancel","_aero_lbm_live_finish",
+"_aero_advect","_aero_rigid_step","_aero_fly","_malloc","_free"]'
 EXPORTS="$(echo "$EXPORTS" | tr -d '\n ')"
 
-PTHREAD_FLAGS=()
-if [ "${AEROLAB_PTHREADS:-0}" = "1" ]; then
-  PTHREAD_FLAGS=(-pthread -sPTHREAD_POOL_SIZE=4)
+mkdir -p docs
+COMMON=(-O3 -std=c++17
+  -Icore/include
+  "${SRCS[@]}"
+  -sMODULARIZE=1 -sEXPORT_NAME=createAeroCore
+  -sENVIRONMENT=web,worker,node
+  -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=67108864
+  -sALLOW_TABLE_GROWTH=1
+  -sEXPORTED_FUNCTIONS="$EXPORTS"
+  -sEXPORTED_RUNTIME_METHODS='["cwrap","ccall","UTF8ToString","addFunction","removeFunction","HEAPU8","HEAPF32","HEAPF64","HEAPU32"]'
+  -sNO_EXIT_RUNTIME=1 -sFILESYSTEM=0)
+
+em++ "${COMMON[@]}" -o docs/aerocore.js
+ls -lh docs/aerocore.js docs/aerocore.wasm
+
+if [ "${AEROLAB_SKIP_MT:-0}" != "1" ]; then
+  # Pthread build for the live-session worker. PTHREAD_POOL_SIZE pre-spawns
+  # workers so the core session thread (plus any solver-internal threads)
+  # can start without blocking the worker's event loop.
+  em++ "${COMMON[@]}" -pthread -sPTHREAD_POOL_SIZE=8 -o docs/aerocore-mt.js
+  ls -lh docs/aerocore-mt.js docs/aerocore-mt.wasm
 fi
 
-mkdir -p docs
-em++ -O3 -std=c++17 \
-  -Icore/include \
-  "${SRCS[@]}" \
-  -o docs/aerocore.js \
-  -sMODULARIZE=1 -sEXPORT_NAME=createAeroCore \
-  -sENVIRONMENT=web,worker,node \
-  -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=67108864 \
-  -sALLOW_TABLE_GROWTH=1 \
-  -sEXPORTED_FUNCTIONS="$EXPORTS" \
-  -sEXPORTED_RUNTIME_METHODS='["cwrap","ccall","UTF8ToString","addFunction","removeFunction","HEAPU8","HEAPF32","HEAPF64","HEAPU32"]' \
-  -sNO_EXIT_RUNTIME=1 -sFILESYSTEM=0 \
-  "${PTHREAD_FLAGS[@]}"
-
-ls -lh docs/aerocore.js docs/aerocore.wasm
-echo "OK: docs/aerocore.js + docs/aerocore.wasm"
+echo "OK: docs/aerocore.js + docs/aerocore.wasm (+ aerocore-mt.* unless skipped)"
 echo "Serve locally:  python3 -m http.server -d docs 8000   ->  http://localhost:8000"
+echo "Live view needs cross-origin isolation (docs/coi.js service worker, or COOP/COEP headers when self-hosting)."

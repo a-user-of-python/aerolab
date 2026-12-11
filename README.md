@@ -24,6 +24,6 @@ theory/reference cases lives in `core/tests/` and `VALIDATION.md`; the v1.1
 full input-sensitivity audit is in `docs/AUDIT.md`.
 
 ## Status
-v1.2: Files-visible Documents/Models import folder created on launch + in-app Model Library (list/load/rename/delete, refresh on foreground). v1.1: effective-wind/stale-result fix, Files/Open-In import on iPad, panel/LBM/VLM safeguards. Website: https://a-user-of-python.github.io/aerolab/ . CI green is not device verification; the iPad is the final judge.
+v1.3: live CFD view — during Level 3 LBM runs, particles advect through the solver's own published snapshot field (core aero_advect RK2), velocity slice plane with live legend, live step/residual/force readouts, pause freezes solver and particles; final field labelled FINAL, no fake playback. v1.2: Files-visible Documents/Models import folder created on launch + in-app Model Library (list/load/rename/delete, refresh on foreground). v1.1: effective-wind/stale-result fix, Files/Open-In import on iPad, panel/LBM/VLM safeguards. Website: https://a-user-of-python.github.io/aerolab/ . CI green is not device verification; the iPad is the final judge.
 
 License: all rights reserved, viewing only (see LICENSE).

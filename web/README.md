@@ -15,7 +15,9 @@ results.
 | File | What |
 |---|---|
 | `docs/index.html` | The whole app: inline CSS/JS, raw WebGL2 renderer, no CDN deps (works offline once the core is beside it) |
-| `docs/aerocore.js` + `docs/aerocore.wasm` | Emscripten build of `core/src/*.cpp` (generated, not hand-written) |
+| `docs/aerocore.js` + `docs/aerocore.wasm` | Single-threaded Emscripten build of `core/src/*.cpp` (generated, not hand-written) |
+| `docs/aerocore-mt.js` + `docs/aerocore-mt.wasm` | Pthread build for the v1.3 live LBM session worker (generated) |
+| `docs/coi.js` | Service worker injecting COOP/COEP headers client-side so GitHub Pages pages become cross-origin-isolated (SharedArrayBuffer for pthreads); caches nothing |
 | `web/build_wasm.sh` | Builds the core into `docs/` |
 | `web/test_node.mjs` | Node verification: page logic + mock marshalling + real-core smoke tests when built |
 | `web/WORKFLOW-WEB.yml` | CI snippet for the coordinator to merge into `.github/workflows/` (builds WASM, smoke-tests, deploys `docs/` to Pages) |
@@ -34,12 +36,34 @@ The build uses `-sMODULARIZE=1 -sEXPORT_NAME=createAeroCore`, exports the
 `aero_*` C API plus `malloc/free`, and the runtime methods the page needs
 (`cwrap`, `addFunction` for the LBM progress callback, heap views).
 
-**Threads:** the default build is single-threaded. `std::thread` in the core
-needs SharedArrayBuffer under Emscripten, which requires cross-origin
-isolation (COOP/COEP headers) that GitHub Pages cannot set. If you self-host
-with those headers, `AEROLAB_PTHREADS=1 bash web/build_wasm.sh` enables
-pthreads. The page itself runs LBM in a Web Worker either way, so the UI
-stays responsive; cancel terminates the worker.
+**Threads / live CFD view (v1.3):** `build_wasm.sh` produces two builds.
+`aerocore.*` is single-threaded (main thread + fallback) and
+`aerocore-mt.*` is the pthread build (`-pthread -sPTHREAD_POOL_SIZE=8`;
+`AEROLAB_SKIP_MT=1` skips it). Level 3 first tries a **live session**:
+the solver runs on a core-owned thread inside a Web Worker
+(`aero_lbm_live_*`), snapshots (downsampled field ≤64³, step/residual/
+force/state) post to the page at ≤20 Hz, particles are advected per
+render frame through the latest snapshot by core `aero_advect` (RK2,
+trilinear — no JS physics), and a slice plane colours the same snapshot
+(velocity magnitude, or vorticity magnitude computed from snapshot
+gradients and labelled as such). Pause freezes solver and particles;
+cancel ends the session; after finish the field is labelled FINAL and
+particles advect through the frozen final snapshot — there is no
+playback loop. Particle time scale is a labelled display multiplier;
+the field is real m/s.
+
+Emscripten pthreads need SharedArrayBuffer, i.e. a cross-origin-isolated
+page (COOP/COEP headers) — GitHub Pages cannot set those, so
+`docs/coi.js` is a service worker that injects them client-side (the
+page registers it and reloads once). The pthread build must not be the
+only build: without SharedArrayBuffer it fails to instantiate at all.
+If isolation is unavailable, or live snapshots observably never advance
+(step stays 0 for 3 s after session start — e.g. single-threaded WASM
+where the core session thread cannot run), the page says so plainly and
+falls back to the blocking `aero_lbm` worker run (progress only, no live
+view). It never fakes motion. Note for core: the live session thread
+must not be compiled out under `__EMSCRIPTEN__` for the pthread build,
+or the web live view can never light up (the fallback will engage).
 
 ## Architecture
 
@@ -50,8 +74,13 @@ stays responsive; cancel terminates the worker.
   so page and worker can never drift apart.
 - **Worker**: LBM runs in a Blob-URL Web Worker with its own core instance.
   The mesh is recreated there from the sample kind/scale or the original
-  imported file bytes. Progress posts back throttled; cancel = terminate.
+  imported file bytes. Live sessions poll `aero_lbm_live_snapshot` every
+  50 ms and post changed snapshots; pause/cancel are messages to the
+  session (cancel falls back to terminate after a 4 s grace period).
+  Blocking fallback runs post progress throttled; cancel = terminate.
   If workers are unavailable, it falls back to the main thread and says so.
+  A stale core (missing any required `aero_*` export, including the v1.3
+  live symbols) fails loudly at load instead of silently degrading.
 - **Renderer**: raw WebGL2. Mesh with smooth normals and per-vertex colours
   (per-triangle Cp averaged onto vertices), colour modes Cp / surface
   pressure (p∞ + Cp·q) / surface speed (Bernoulli from Cp, labelled as
@@ -93,8 +122,13 @@ stays responsive; cancel terminates the worker.
   e comes from wake energy and is below 1 by construction.
 - `aero_lbm` viscosity argument is **dynamic viscosity mu (Pa·s)** (`isa[3]`), not
   kinematic nu = mu/rho — the web wrapper/worker/test pass `mu`.
-- Single-threaded WASM on GitHub Pages (see Threads above); fine LBM grids
-  are slow. Grid presets cap at 144×80×96; single-threaded WASM LBM is slow (minutes at fine presets on modest hardware) — progress + cancel are provided, and Coarse is the interactive default scale.
+- Live view needs cross-origin isolation + the pthread build (see Threads
+  above); without it Level 3 is a blocking worker run with progress only,
+  labelled as such. Fine LBM grids are slow either way. Grid presets cap
+  at 144×80×96 — progress/pause/cancel are provided, and Coarse/Medium
+  are the interactive scales. The live/final field shown (particles,
+  slice, streamlines) is the downsampled snapshot (≤64³), labelled with
+  its dims on the result card.
 - Project JSON embeds imported meshes only up to ~6 MB.
 - Colour-map surface speed is derived from Cp via Bernoulli, not measured
   by the solver; labelled as such.
@@ -102,7 +136,17 @@ stays responsive; cancel terminates the worker.
 ## Verification
 
 `node web/test_node.mjs` — extracts the inline scripts, syntax-checks them,
-unit-tests the pure helpers, tests core marshalling against a mock module,
-and, when `docs/aerocore.js` is built, runs the real core (ISA, samples,
-panel honest limits (|Cl| small on wing, Cp range, sphere Cp_min ≈ −1.29), LBM smoke (mu, finite force/diag/field), VLM (e ≤ 1), section, fly, and v1.1 direction sensitivity: effective wind toward/away/cross/down/far, VLM lift flip/refusal, core sweep series differing by direction, Level 1 V-squared/rho scaling). Exit 2 means page logic
-passed but the core was not built in that environment.
+unit-tests the pure helpers (including v1.3 sampleBox/slice/vorticity/
+particle seeding against analytic values), tests core marshalling against
+a mock module (including live-session/advect layouts), and, when
+`docs/aerocore.js` is built, runs the real core (ISA, samples,
+panel honest limits (|Cl| small on wing, Cp range, sphere Cp_min ≈ −1.29), LBM smoke (mu, finite force/diag/field), VLM (e ≤ 1), section, fly, and v1.1 direction sensitivity: effective wind toward/away/cross/down/far, VLM lift flip/refusal, core sweep series differing by direction, Level 1 V-squared/rho scaling). v1.3 gates: a core missing the live exports
+fails loudly (stale core); `aero_advect` is checked against independent
+analytic expectations (uniform field exact displacement, zero field no
+motion, outside-box stays, solid-body rotation orbit angle/radius); the
+live session is exercised on the pthread build (`docs/aerocore-mt.js`,
+required — missing MT build fails): snapshot step advances, snapshot
+field differs between steps, pause snapshots are byte-identical with the
+step frozen, resume runs to done, finish returns finite force/diag/Cp
+with drag +x. Exit 2 means page logic passed but the core was not built
+in that environment.

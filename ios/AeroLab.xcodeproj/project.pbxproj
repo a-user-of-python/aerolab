@@ -12,6 +12,7 @@
 		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
 		BDD6612168F3D3B0454E3DFA /* CoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB53F652BBD8A2981F2E137F /* CoreBridge.swift */; };
 		709DDF1583DE248126BFEB69 /* GraphsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DDD3B5C0924A03FC4590574 /* GraphsView.swift */; };
+		E14AE4C3D512F12102382263 /* LiveCFD.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2002E1D5129DE22DAA81FDAB /* LiveCFD.swift */; };
 		5ACB17C789A0D200A987B5B2 /* MetalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0CBC658E2E86E9E3EC8BF56 /* MetalView.swift */; };
 		4E7C049AAD9B0C4133337F63 /* ModelLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D48E85F1806AB8B5D28E37 /* ModelLibrary.swift */; };
 		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
@@ -31,6 +32,7 @@
 		CB53F652BBD8A2981F2E137F /* CoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreBridge.swift; sourceTree = "<group>"; };
 		4DDD3B5C0924A03FC4590574 /* GraphsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphsView.swift; sourceTree = "<group>"; };
 		B15A13ACECE86FF5B996CE6C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		2002E1D5129DE22DAA81FDAB /* LiveCFD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCFD.swift; sourceTree = "<group>"; };
 		D0CBC658E2E86E9E3EC8BF56 /* MetalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalView.swift; sourceTree = "<group>"; };
 		F3D48E85F1806AB8B5D28E37 /* ModelLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelLibrary.swift; sourceTree = "<group>"; };
 		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -67,6 +69,7 @@
 				CB53F652BBD8A2981F2E137F,
 				4DDD3B5C0924A03FC4590574,
 				B15A13ACECE86FF5B996CE6C,
+				2002E1D5129DE22DAA81FDAB,
 				D0CBC658E2E86E9E3EC8BF56,
 				F3D48E85F1806AB8B5D28E37,
 				C22586ABB49CABC9DB8DB398,
@@ -117,6 +120,7 @@
 				82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */,
 				BDD6612168F3D3B0454E3DFA /* CoreBridge.swift in Sources */,
 				709DDF1583DE248126BFEB69 /* GraphsView.swift in Sources */,
+				E14AE4C3D512F12102382263 /* LiveCFD.swift in Sources */,
 				5ACB17C789A0D200A987B5B2 /* MetalView.swift in Sources */,
 				4E7C049AAD9B0C4133337F63 /* ModelLibrary.swift in Sources */,
 				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
@@ -240,7 +244,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -251,7 +255,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.user.aerolab;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "AeroLab/AeroLab-Bridging-Header.h";
@@ -267,7 +271,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -278,7 +282,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.user.aerolab;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "AeroLab/AeroLab-Bridging-Header.h";

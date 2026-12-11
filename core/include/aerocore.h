@@ -133,6 +133,72 @@ void aero_rigid_step(double state[13], const double force_world[3], const double
 //   power required W, glide ratio, glide angle deg, sink rate m/s
 void aero_fly(const double in[12], double out[12]);
 
+// ---- Live LBM session (v1.3): watch Level 3 CFD actually running ----
+// Same solver, geometry/domain/source params and numerics as aero_lbm, but
+// stepping runs on a core-owned thread and the caller pulls snapshots of the
+// real solver state. There is no decorative/interpolated animation: every
+// snapshot field is copied from the distributions at the reported step, and
+// the reported force is the momentum-exchange force of those same
+// distributions. Setup (voxelization etc.) runs synchronously in
+// aero_lbm_live_start; the mesh and sources are copied, so the caller may
+// free the mesh handle once start returns. Returns session id >=0, or -1 on
+// bad inputs / if the solver thread cannot be spawned.
+int aero_lbm_live_start(int h, int nx,int ny,int nz,
+                        double domain_x,double domain_y,double domain_z,
+                        double rho,double viscosity,double ref_area,int steps,
+                        const double* sources,int n_sources);
+// Snapshot grid dims (each <=64, point-sampled from the solver grid: each
+// snapshot cell holds the actual macroscopic values of the solver cell at
+// its centre, solid cells zero) + domain box. box[6]: minx,miny,minz,
+// maxx,maxy,maxz (object frame, meters, centered on mesh centroid).
+// Either output pointer may be NULL. Returns 0 ok, -1 bad id.
+int aero_lbm_live_dims(int id, int dims[3], double box[6]);
+// Copy latest published snapshot into field_out (dims product *4 floats:
+// u,v,w,p, layout ((z*ny)+y)*nx+x, object frame m/s + Pa gauge; may be NULL
+// to poll info only). Thread-safe double buffer; never blocks the solver
+// beyond a pointer swap. The solver publishes at most every ~50 ms of wall
+// time, plus the step-0 initial condition before start returns, one when
+// pausing (so the frozen snapshot is the state at the frozen step), and a
+// final snapshot when it stops. info[10] (may be NULL): step, steps_total,
+// residual, force_x, force_y, force_z (N, instantaneous at that step),
+// max_velocity (m/s, over snapshot fluid cells), state (0 running,
+// 1 paused, 2 done, 3 cancelled, 4 diverged; current session state, all
+// other fields are from the publish), mean_density (lattice units, over
+// snapshot fluid cells), snapshot_seq (increments every publish).
+// Returns 0 ok, -1 bad id.
+int aero_lbm_live_snapshot(int id, float* field_out, double info[10]);
+// Pause/resume stepping. Pause blocks until the solver has parked between
+// steps (or finished); while paused the step is frozen and repeated
+// snapshots are byte-identical. Resume is non-blocking.
+// Returns 0 ok, -1 bad id.
+int aero_lbm_live_pause(int id, int pause);   // 1 pause, 0 resume
+// Request cancellation (non-blocking; wakes a paused solver). The solver
+// stops between steps, publishes a final snapshot with state 3, and the
+// thread exits; collect results with aero_lbm_live_finish.
+// Returns 0 ok, -1 bad id.
+int aero_lbm_live_cancel(int id);
+// Join the solver thread (resuming it first if paused, so call cancel
+// before finish to stop early), write final force/moment/diag (same layouts
+// and averaging semantics as aero_lbm; any of the three may be NULL) and
+// optional per-triangle cp_out (may be NULL). Frees the session; the id is
+// invalid afterwards, so pull the final snapshot before calling finish.
+// Returns 0 ok, 2 diverged, 3 cancelled, -1 bad id.
+int aero_lbm_live_finish(int id, double force[3], double moment[3], double diag[8], double* cp_out);
+
+// Advect particles through a snapshot field: RK2 (midpoint), trilinear
+// interpolation of u,v,w (samples sit at snapshot cell centres; coordinates
+// clamp at the box faces). particles: n*3 floats xyz in/out (object frame
+// m). dt seconds (display-scaled by caller; field is real m/s, so motion
+// direction and speed ratios are the field's). A particle outside the box,
+// or whose interpolated velocity is near-zero (<1e-9 m/s, e.g. inside the
+// solid), stays put; if the midpoint lands outside the box an Euler step
+// with the starting velocity is taken instead (so it leaves and the caller
+// can reseed), and if the midpoint velocity is near-zero the particle
+// stays (it does not penetrate the solid). Returns count moved, -1 on bad
+// inputs.
+int aero_advect(const float* field, const int dims[3], const double box[6],
+                float* particles, int n, double dt);
+
 #ifdef __cplusplus
 }
 #endif

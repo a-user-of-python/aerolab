@@ -19,20 +19,22 @@
 //    Reported Cd/Cl are measured from the actual simulated force, so they
 //    reflect the effective (clamped) behaviour, not the nominal Re.
 //  - viscosity argument is dynamic viscosity (Pa*s); nu = viscosity / rho.
+//  - aero_lbm and the live session API (aero_lbm_live_*) share this one
+//    solver object/stepper; live snapshots are copied from the actual
+//    distributions at the reported step (no decorative animation).
 #include "internal.h"
 #include "aerocore.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
-#ifndef __EMSCRIPTEN__
-#include <condition_variable>
 #include <mutex>
 #include <thread>
-#endif
 
 using namespace aero;
 
@@ -120,26 +122,112 @@ struct SlabPool {
 struct Source { Vec3 center, dir; double speed = 0, radius = 0; };
 struct BoundaryLink { int cell; int dir; Vec3 r; }; // r = cell center - centroid (m)
 
-} // namespace
+// ---------------------------------------------------------------------------
+// Solver session object: all state for one LBM run. aero_lbm drives it
+// synchronously; the live API drives the identical stepper on a core-owned
+// thread and publishes snapshots of the real distributions. Keeping one
+// code path is what makes live final results match aero_lbm exactly.
+// ---------------------------------------------------------------------------
+struct LbmSolver {
+    LbmSolver() = default;
+    LbmSolver(const LbmSolver&) = delete;
+    LbmSolver& operator=(const LbmSolver&) = delete;
 
-extern "C" int aero_lbm(int h, int nx, int ny, int nz,
-                        double domain_x, double domain_y, double domain_z,
-                        double rho, double viscosity, double ref_area, int steps,
-                        const double* sources, int n_sources,
-                        double force[3], double moment[3], double diag[8],
-                        float* field_out, double* cp_out,
-                        aero_progress_cb progress_cb, void* user) {
-    for (int i = 0; i < 3; i++) { force[i] = 0; moment[i] = 0; }
-    for (int i = 0; i < 8; i++) diag[i] = 0;
-    Mesh* m = mesh_get(h);
-    if (!m || m->t.empty()) { set_error("lbm: bad mesh handle"); return 1; }
+    // Configuration / derived setup state (set by setup()).
+    Mesh mesh_storage;          // copied at setup; caller may free its handle
+    Mesh* m = nullptr;          // == &mesh_storage after setup
+    int nx = 0, ny = 0, nz = 0, steps = 0, N = 0;
+    double domain_x = 0, domain_y = 0, domain_z = 0;
+    double rho = 0, viscosity = 0, ref_area = 0;
+    std::vector<Source> src;
+    Vec3 inlet_vel{}, inlet_lat{}, ref_dir{};
+    bool have_global = false;
+    double u_ref = 0, vel_scale = 0;
+    static constexpr double u_lat_ref = 0.07;
+    double dx = 0, dy = 0, dz = 0, dx_avg = 0;
+    Vec3 centroid{}, origin{};  // origin = domain min corner (object frame)
+    std::vector<char> solid;
+    long solid_cells = 0;
+    int inlet_axis = -1, inlet_side = 0;
+    bool face_solid[3][2] = {};
+    std::vector<char> in_source;
+    std::vector<std::array<float, 3>> source_vel;
+    std::vector<BoundaryLink> links;
+    double tau0 = 0;
+    static constexpr double Cs = 0.07;  // Smagorinsky constant
+    std::vector<float> f_old, f_new, link_q;
+    int offset[19] = {};
+    std::vector<double> max_u2_per_z;
+    std::atomic<bool> nan_seen{false};
+    double force_scale = 0;
+#ifndef __EMSCRIPTEN__
+    std::unique_ptr<SlabPool> pool;
+#endif
+
+    // Run state.
+    Vec3 force_avg{}, moment_avg{};
+    long avg_count = 0;
+    int avg_start = 0;
+    Vec3 prev_window_force{};
+    bool have_prev_window = false;
+    Vec3 window_force_sum{};
+    long window_count = 0;
+    double residual = 1.0, max_vel_phys = 0;
+    int steps_done = 0;
+    bool diverged = false, cancelled = false;
+
+    // Hooks. progress_cb: aero_lbm only (nonzero return cancels, checked
+    // every 50 steps as before). between_steps: live session only, called
+    // before each step (publish / pause-park / cancel check); returning
+    // false stops the run as cancelled.
+    aero_progress_cb progress_cb = nullptr;
+    void* progress_user = nullptr;
+    std::function<bool()> between_steps;
+
+    bool setup(int h, int nx_, int ny_, int nz_,
+               double domain_x_, double domain_y_, double domain_z_,
+               double rho_, double viscosity_, double ref_area_, int steps_,
+               const double* sources, int n_sources);
+    Vec3 cell_center(int ix, int iy, int iz) const {
+        return Vec3{origin.x + (ix + 0.5) * dx, origin.y + (iy + 0.5) * dy,
+                    origin.z + (iz + 0.5) * dz};
+    }
+    int idx(int ix, int iy, int iz) const { return (iz * ny + iy) * nx + ix; }
+    float reflected(const float* fo, int cell, int i) const;
+    void step_range(int iz0, int iz1, const float* fo, float* fn);
+    // Instantaneous momentum-exchange force/moment (N, N*m) of the current
+    // distributions f_old -- the same sum the run loop accumulates.
+    Vec3 instantaneous_force(Vec3* moment_out) const;
+    void run();
+    // Final force/moment/diag (+ optional full field / per-triangle Cp),
+    // identical layouts and averaging semantics for both entry points.
+    void finalize(double force[3], double moment[3], double diag[8],
+                  float* field_out, double* cp_out) const;
+    // Downsampled snapshot of f_old: sdims cells (point-sampled solver
+    // cells), 4 floats each (u,v,w,p), solid cells zero. Also reports max
+    // velocity and mean lattice density over the snapshot fluid cells.
+    void snapshot_field(const int sdims[3], float* out,
+                        double& max_vel, double& mean_density) const;
+};
+
+bool LbmSolver::setup(int h, int nx_, int ny_, int nz_,
+                      double domain_x_, double domain_y_, double domain_z_,
+                      double rho_, double viscosity_, double ref_area_, int steps_,
+                      const double* sources, int n_sources) {
+    nx = nx_; ny = ny_; nz = nz_; steps = steps_;
+    domain_x = domain_x_; domain_y = domain_y_; domain_z = domain_z_;
+    rho = rho_; viscosity = viscosity_; ref_area = ref_area_;
+    Mesh* src_mesh = mesh_get(h);
+    if (!src_mesh || src_mesh->t.empty()) { set_error("lbm: bad mesh handle"); return false; }
+    mesh_storage = *src_mesh;  // copy: live sessions outlive the handle
+    m = &mesh_storage;
     if (nx < 8 || ny < 8 || nz < 8 || domain_x <= 0 || domain_y <= 0 || domain_z <= 0 ||
         rho <= 0 || ref_area <= 0 || steps <= 0 || !sources || n_sources <= 0) {
-        set_error("lbm: bad grid/domain/source inputs"); return 1;
+        set_error("lbm: bad grid/domain/source inputs"); return false;
     }
-    std::vector<Source> src;
-    Vec3 inlet_vel{0, 0, 0};
-    bool have_global = false;
+    src.clear();
+    inlet_vel = Vec3{0, 0, 0};
+    have_global = false;
     double max_local_speed = 0;
     for (int i = 0; i < n_sources; i++) {
         const double* s = sources + i * 8;
@@ -153,31 +241,25 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
         if (so.radius <= 0) { have_global = true; inlet_vel += so.dir * so.speed; }
         else max_local_speed = std::max(max_local_speed, so.speed);
     }
-    if (src.empty()) { set_error("lbm: no valid sources"); return 1; }
-    double u_ref = have_global ? norm(inlet_vel) : max_local_speed;
+    if (src.empty()) { set_error("lbm: no valid sources"); return false; }
+    u_ref = have_global ? norm(inlet_vel) : max_local_speed;
     if (u_ref <= 0) { // cancelling global sources: fall back to max speed
         u_ref = 0;
         for (auto& s : src) u_ref = std::max(u_ref, s.speed);
         inlet_vel = src[0].dir * src[0].speed;
     }
-    Vec3 ref_dir = have_global ? normalized(inlet_vel) : src[0].dir;
+    ref_dir = have_global ? normalized(inlet_vel) : src[0].dir;
 
-    const double u_lat_ref = 0.07;
-    double vel_scale = u_lat_ref / u_ref; // physical -> lattice velocity
-    Vec3 inlet_lat = inlet_vel * vel_scale;
-    double dx = domain_x / nx, dy = domain_y / ny, dz = domain_z / nz;
-    double dx_avg = (dx + dy + dz) / 3.0;
-    Vec3 centroid = mesh_centroid(*m);
-    Vec3 origin = centroid - Vec3{domain_x, domain_y, domain_z} * 0.5; // min corner
-    auto cell_center = [&](int ix, int iy, int iz) {
-        return Vec3{origin.x + (ix + 0.5) * dx, origin.y + (iy + 0.5) * dy,
-                    origin.z + (iz + 0.5) * dz};
-    };
-    const int N = nx * ny * nz;
-    auto idx = [&](int ix, int iy, int iz) { return (iz * ny + iy) * nx + ix; };
+    vel_scale = u_lat_ref / u_ref; // physical -> lattice velocity
+    inlet_lat = inlet_vel * vel_scale;
+    dx = domain_x / nx; dy = domain_y / ny; dz = domain_z / nz;
+    dx_avg = (dx + dy + dz) / 3.0;
+    centroid = mesh_centroid(*m);
+    origin = centroid - Vec3{domain_x, domain_y, domain_z} * 0.5; // min corner
+    N = nx * ny * nz;
 
     // ---- Voxelize: ray casting along +X per (y,z) row, per component ----
-    std::vector<char> solid(N, 0);
+    solid.assign(N, 0);
     {
         // Component id per triangle via union-find on vertices.
         std::vector<uint32_t> parent(m->v.size());
@@ -251,19 +333,18 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
 #endif
             voxelize_rows(0, nz);
     }
-    long solid_cells = 0;
+    solid_cells = 0;
     for (char s : solid) solid_cells += s;
-    diag[6] = (double)solid_cells;
 
     // Face classification.
-    int inlet_axis = -1, inlet_side = 0; // side 0 = min face, 1 = max face
+    inlet_axis = -1; inlet_side = 0; // side 0 = min face, 1 = max face
     if (have_global) {
         double comps[3] = {inlet_vel.x, inlet_vel.y, inlet_vel.z};
         inlet_axis = 0;
         for (int a = 1; a < 3; a++) if (std::fabs(comps[a]) > std::fabs(comps[inlet_axis])) inlet_axis = a;
         inlet_side = comps[inlet_axis] > 0 ? 0 : 1;
     }
-    bool face_solid[3][2] = {};
+    std::memset(face_solid, 0, sizeof face_solid);
     for (int iz = 0; iz < nz; iz++) for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
         if (!solid[idx(ix, iy, iz)]) continue;
         if (ix == 0) face_solid[0][0] = true;
@@ -289,8 +370,8 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
     bb_mx = bb_mx + Vec3{bb_margin, bb_margin, bb_margin};
 
     // Local-source imposed velocity per cell (lattice units); flag array.
-    std::vector<char> in_source(N, 0);
-    std::vector<std::array<float, 3>> source_vel(N);
+    in_source.assign(N, 0);
+    source_vel.assign(N, std::array<float, 3>{});
     for (auto& s : src) {
         if (s.radius <= 0) continue;
         Vec3 u = s.dir * (s.speed * vel_scale);
@@ -315,7 +396,7 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
     }
 
     // Boundary links for momentum exchange.
-    std::vector<BoundaryLink> links;
+    links.clear();
     for (int iz = 0; iz < nz; iz++) for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
         int id = idx(ix, iy, iz);
         if (solid[id]) continue;
@@ -330,11 +411,11 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
     // Viscosity / tau.
     double nu_phys = (viscosity > 0 ? viscosity : 1.81e-5) / rho;
     double nu_lat = nu_phys * vel_scale / dx_avg;
-    double tau0 = 0.5 + 3.0 * nu_lat;
+    tau0 = 0.5 + 3.0 * nu_lat;
     tau0 = std::max(0.51, std::min(tau0, 2.0)); // stability clamp (see header comment)
-    const double Cs = 0.07;
 
-    std::vector<float> f_old((size_t)19 * N), f_new((size_t)19 * N);
+    f_old.assign((size_t)19 * N, 0.0f);
+    f_new.assign((size_t)19 * N, 0.0f);
     Vec3 u_init = have_global ? inlet_lat : Vec3{0, 0, 0};
     for (int i = 0; i < N; i++) {
         Vec3 u = solid[i] ? Vec3{0, 0, 0} : u_init;
@@ -344,12 +425,11 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
             f_new[(size_t)i * 19 + q] = v;
         }
     }
-    int offset[19];
     for (int q = 0; q < 19; q++) offset[q] = CZ[q] * ny * nx + CY[q] * nx + CX[q];
 
     // Wall-distance fraction q for each boundary link (Bouzidi interpolation):
     // ray from the fluid cell centre along the link direction, first mesh hit.
-    std::vector<float> link_q((size_t)N * 19, 0.5f);
+    link_q.assign((size_t)N * 19, 0.5f);
     {
         // Triangle bounding boxes for quick rejection.
         struct TriBox { Vec3 mn, mx; };
@@ -396,276 +476,669 @@ extern "C" int aero_lbm(int h, int nx, int ny, int nz,
             link_q[(size_t)lk.cell * 19 + lk.dir] = (float)q;
         }
     }
+    // Run-state initialisation.
+    max_u2_per_z.assign(nz, 0.0);
+    nan_seen = false;
+    force_scale = rho * dx_avg * dx_avg * u_ref * u_ref / (u_lat_ref * u_lat_ref);
+    force_avg = Vec3{}; moment_avg = Vec3{};
+    avg_count = 0;
+    avg_start = steps - std::max(50, steps / 5);
+    prev_window_force = Vec3{};
+    have_prev_window = false;
+    window_force_sum = Vec3{};
+    window_count = 0;
+    residual = 1.0;
+    max_vel_phys = 0;
+    steps_done = 0;
+    diverged = false;
+    cancelled = false;
+    return true;
+}
+
     // Reflected distribution for a boundary link (direction i into solid),
     // Bouzidi linear interpolation. fo = post-collision distributions.
-    auto reflected = [&](const float* fo, int cell, int i) -> float {
-        float q = link_q[(size_t)cell * 19 + i];
-        float f_i = fo[(size_t)cell * 19 + i];
-        float bouzidi;
-        if (q < 0.5f) {
-            int back = cell - offset[i]; // fluid node away from wall; link
-            // setup forces q>=0.5 when that node is outside/solid.
-            float f_back = (back >= 0 && back < N && !solid[back]) ? fo[(size_t)back * 19 + i] : f_i;
-            bouzidi = 2.0f * q * f_i + (1.0f - 2.0f * q) * f_back;
-        } else {
-            float f_opp = fo[(size_t)cell * 19 + OPP[i]];
-            bouzidi = f_i / (2.0f * q) + (2.0f * q - 1.0f) / (2.0f * q) * f_opp;
-        }
-        return bouzidi;
-    };
-
-
-    std::vector<double> max_u2_per_z(nz, 0);
-    std::atomic<bool> nan_seen{false};
-    double force_scale = rho * dx_avg * dx_avg * u_ref * u_ref / (u_lat_ref * u_lat_ref);
-    Vec3 force_avg{}, moment_avg{};
-    long avg_count = 0;
-    int avg_start = steps - std::max(50, steps / 5);
-    Vec3 prev_window_force{};
-    bool have_prev_window = false;
-    Vec3 window_force_sum{};
-    long window_count = 0;
-    double residual = 1.0;
-    int steps_done = 0;
-    bool diverged = false, cancelled = false;
-
-    auto step_range = [&](int iz0, int iz1, const float* fo, float* fn) {
-        for (int iz = iz0; iz < iz1; iz++) {
-            double local_max_u2 = 0;
-            for (int iy = 0; iy < ny; iy++) {
-                for (int ix = 0; ix < nx; ix++) {
-                    int id = idx(ix, iy, iz);
-                    if (solid[id]) continue;
-                    float g[19];
-                    bool interior = ix > 0 && iy > 0 && iz > 0 && ix < nx - 1 && iy < ny - 1 && iz < nz - 1;
-                    float rho_l = 0, mx = 0, my = 0, mz = 0;
-                    if (interior) {
-                        for (int q = 0; q < 19; q++) {
-                            int sid = id - offset[q];
-                            float gv = solid[sid] ? reflected(fo, id, OPP[q])
-                                                  : fo[(size_t)sid * 19 + q];
-                            g[q] = gv;
-                            rho_l += gv; mx += CXF[q] * gv; my += CYF[q] * gv; mz += CZF[q] * gv;
-                        }
-                    } else {
-                        for (int q = 0; q < 19; q++) {
-                            int sx = ix - CX[q], sy = iy - CY[q], sz = iz - CZ[q];
-                            float gv;
-                            if (sx >= 0 && sy >= 0 && sz >= 0 && sx < nx && sy < ny && sz < nz) {
-                                int sid = idx(sx, sy, sz);
-                                gv = solid[sid] ? reflected(fo, id, OPP[q])
-                                                : fo[(size_t)sid * 19 + q];
-                            } else {
-                                // Source cell outside the domain: boundary condition.
-                                int axis = (sx < 0 || sx >= nx) ? 0 : (sy < 0 || sy >= ny) ? 1 : 2;
-                                int side = (axis == 0 ? sx : axis == 1 ? sy : sz) < 0 ? 0 : 1;
-                                if (have_global && axis == inlet_axis && side == inlet_side) {
-                                    gv = (float)feq_q(q, 1.0, inlet_lat.x, inlet_lat.y, inlet_lat.z);
-                                } else if (have_global && axis == inlet_axis) {
-                                    gv = fo[(size_t)id * 19 + q]; // zero-gradient outlet
-                                } else if (face_solid[axis][side]) {
-                                    // Slip wall: specular reflection of q across face.
-                                    int rc[3] = {CX[q], CY[q], CZ[q]};
-                                    rc[axis] = -rc[axis];
-                                    int rq = q;
-                                    for (int k = 0; k < 19; k++)
-                                        if (CX[k] == rc[0] && CY[k] == rc[1] && CZ[k] == rc[2]) { rq = k; break; }
-                                    gv = fo[(size_t)id * 19 + rq];
-                                } else {
-                                    Vec3 uf = have_global ? inlet_lat : Vec3{0, 0, 0};
-                                    gv = (float)feq_q(q, 1.0, uf.x, uf.y, uf.z); // far-field
-                                }
-                            }
-                            g[q] = gv;
-                            rho_l += gv; mx += CXF[q] * gv; my += CYF[q] * gv; mz += CZF[q] * gv;
-                        }
-                    }
-                    if (!(rho_l > 0) || !std::isfinite(rho_l)) { nan_seen = true; rho_l = 1; mx = my = mz = 0; }
-                    float inv_rho = 1.0f / rho_l;
-                    float ux = mx * inv_rho, uy = my * inv_rho, uz = mz * inv_rho;
-                    double u2 = (double)ux * ux + (double)uy * uy + (double)uz * uz;
-                    if (u2 > local_max_u2) local_max_u2 = u2;
-                    float* dst = fn + (size_t)id * 19;
-                    if (in_source[id]) {
-                        // Finite-rate fan model: relax the local velocity
-                        // toward the source target instead of resetting it
-                        // outright every step. An instant reset is an
-                        // infinite momentum source -- a jet overlapping the
-                        // body produced Cd > 160 in testing. Relaxation
-                        // (8%/step) lets a real jet develop while keeping
-                        // momentum injection finite and forces physical.
-                        const float k = 0.08f;
-                        float sux = ux + k * (source_vel[id][0] - ux);
-                        float suy = uy + k * (source_vel[id][1] - uy);
-                        float suz = uz + k * (source_vel[id][2] - uz);
-                        float su2 = sux * sux + suy * suy + suz * suz;
-                        for (int q = 0; q < 19; q++) {
-                            float cu = CXF[q] * sux + CYF[q] * suy + CZF[q] * suz;
-                            dst[q] = WF[q] * rho_l * (1.0f + 3.0f * cu + 4.5f * cu * cu - 1.5f * su2);
-                        }
-                        continue;
-                    }
-                    // Smagorinsky LES: tau_eff from non-equilibrium stress.
-                    float fe[19];
-                    float pixx = 0, piyy = 0, pizz = 0, pixy = 0, pixz = 0, piyz = 0;
-                    float u2f = ux * ux + uy * uy + uz * uz;
-                    float base = rho_l * (1.0f - 1.5f * u2f);
-                    for (int q = 0; q < 19; q++) {
-                        float cu = CXF[q] * ux + CYF[q] * uy + CZF[q] * uz;
-                        fe[q] = WF[q] * (base + rho_l * (3.0f * cu + 4.5f * cu * cu));
-                        float d = g[q] - fe[q];
-                        pixx += CXF[q] * CXF[q] * d; piyy += CYF[q] * CYF[q] * d;
-                        pizz += CZF[q] * CZF[q] * d; pixy += CXF[q] * CYF[q] * d;
-                        pixz += CXF[q] * CZF[q] * d; piyz += CYF[q] * CZF[q] * d;
-                    }
-                    float pi_norm = std::sqrt(pixx * pixx + piyy * piyy + pizz * pizz +
-                                              2.0f * (pixy * pixy + pixz * pixz + piyz * piyz));
-                    float tau_eff = 0.5f * ((float)tau0 + std::sqrt((float)(tau0 * tau0) +
-                        18.0f * (float)(Cs * Cs) * 1.41421356f * pi_norm * inv_rho));
-                    float omega = 1.0f / tau_eff;
-                    // Regularized BGK: project the non-equilibrium part onto
-                    // its second-order Hermite component (from Pi_neq). This
-                    // filters ghost modes and stabilizes tau near 0.5.
-                    for (int q = 0; q < 19; q++) {
-                        float f_neq_reg = WF[q] * 4.5f *
-                            ((CXF[q] * CXF[q] - 1.0f / 3.0f) * pixx +
-                             (CYF[q] * CYF[q] - 1.0f / 3.0f) * piyy +
-                             (CZF[q] * CZF[q] - 1.0f / 3.0f) * pizz +
-                             2.0f * CXF[q] * CYF[q] * pixy +
-                             2.0f * CXF[q] * CZF[q] * pixz +
-                             2.0f * CYF[q] * CZF[q] * piyz);
-                        dst[q] = fe[q] + (1.0f - omega) * f_neq_reg;
-                    }
-                }
-            }
-            max_u2_per_z[iz] = local_max_u2;
-        }
-    };
-
-#ifndef __EMSCRIPTEN__
-    unsigned hw_threads = std::thread::hardware_concurrency();
-    std::unique_ptr<SlabPool> pool;
-    if (hw_threads > 1 && nz >= 8 && N > 20000) pool = std::make_unique<SlabPool>(hw_threads);
-#endif
-    for (int step = 0; step < steps; step++) {
-        // Momentum-exchange force from post-collision distributions.
-        Vec3 F_lat{}, M_lat{};
-        for (auto& lk : links) {
-            double fv = (double)f_old[(size_t)lk.cell * 19 + lk.dir] +
-                        reflected(f_old.data(), lk.cell, lk.dir);
-            Vec3 fl{CX[lk.dir] * fv, CY[lk.dir] * fv, CZ[lk.dir] * fv};
-            F_lat += fl;
-            M_lat += cross(lk.r, fl);
-        }
-        Vec3 F_phys = F_lat * force_scale;
-        window_force_sum += F_phys;
-        window_count++;
-        if (step >= avg_start) {
-            force_avg += F_phys;
-            moment_avg += M_lat * force_scale;
-            avg_count++;
-        }
-#ifndef __EMSCRIPTEN__
-        if (pool) {
-            const float* fo = f_old.data();
-            float* fn = f_new.data();
-            pool->run([&](int z0, int z1) { step_range(z0, z1, fo, fn); }, nz);
-        } else
-#endif
-            step_range(0, nz, f_old.data(), f_new.data());
-        f_old.swap(f_new);
-        steps_done = step + 1;
-
-        if ((step + 1) % 50 == 0 || step == steps - 1) {
-            double max_u2 = 0;
-            for (double v : max_u2_per_z) max_u2 = std::max(max_u2, v);
-            double max_u_lat = std::sqrt(max_u2);
-            diag[4] = max_u_lat / vel_scale;
-            Vec3 window_force = window_count ? window_force_sum / (double)window_count : Vec3{};
-            if (have_prev_window) {
-                double denom = norm(window_force) + 1e-12;
-                residual = norm(window_force - prev_window_force) / denom;
-            }
-            prev_window_force = window_force;
-            have_prev_window = true;
-            window_force_sum = {};
-            window_count = 0;
-            if (nan_seen || !(max_u_lat < 0.45)) { diverged = true; break; }
-            if (progress_cb) {
-                if (progress_cb((double)(step + 1) / steps, residual, user) != 0) {
-                    cancelled = true; break;
-                }
-            }
-        }
+float LbmSolver::reflected(const float* fo, int cell, int i) const {
+    float q = link_q[(size_t)cell * 19 + i];
+    float f_i = fo[(size_t)cell * 19 + i];
+    float bouzidi;
+    if (q < 0.5f) {
+        int back = cell - offset[i]; // fluid node away from wall; link
+        // setup forces q>=0.5 when that node is outside/solid.
+        float f_back = (back >= 0 && back < N && !solid[back]) ? fo[(size_t)back * 19 + i] : f_i;
+        bouzidi = 2.0f * q * f_i + (1.0f - 2.0f * q) * f_back;
+    } else {
+        float f_opp = fo[(size_t)cell * 19 + OPP[i]];
+        bouzidi = f_i / (2.0f * q) + (2.0f * q - 1.0f) / (2.0f * q) * f_opp;
     }
+    return bouzidi;
+}
 
-    Vec3 F = avg_count ? force_avg / (double)avg_count : prev_window_force;
-    Vec3 M = avg_count ? moment_avg / (double)avg_count : Vec3{};
-    force[0] = F.x; force[1] = F.y; force[2] = F.z;
-    moment[0] = M.x; moment[1] = M.y; moment[2] = M.z;
-    double q_ref = 0.5 * rho * u_ref * u_ref;
-    Vec3 up{0, 1, 0};
-    if (std::fabs(dot(up, ref_dir)) > 0.95) up = {0, 0, 1};
-    Vec3 lift_dir = normalized(up - ref_dir * dot(up, ref_dir));
-    diag[0] = steps_done;
-    diag[1] = residual;
-    diag[2] = dot(F, ref_dir) / (q_ref * ref_area);
-    diag[3] = dot(F, lift_dir) / (q_ref * ref_area);
-    diag[5] = diverged ? 1 : 0;
-    // Mean density + field output from final distributions.
+void LbmSolver::step_range(int iz0, int iz1, const float* fo, float* fn) {
+    for (int iz = iz0; iz < iz1; iz++) {
+        double local_max_u2 = 0;
+        for (int iy = 0; iy < ny; iy++) {
+            for (int ix = 0; ix < nx; ix++) {
+                int id = idx(ix, iy, iz);
+                if (solid[id]) continue;
+                float g[19];
+                bool interior = ix > 0 && iy > 0 && iz > 0 && ix < nx - 1 && iy < ny - 1 && iz < nz - 1;
+                float rho_l = 0, mx = 0, my = 0, mz = 0;
+                if (interior) {
+                    for (int q = 0; q < 19; q++) {
+                        int sid = id - offset[q];
+                        float gv = solid[sid] ? reflected(fo, id, OPP[q])
+                                              : fo[(size_t)sid * 19 + q];
+                        g[q] = gv;
+                        rho_l += gv; mx += CXF[q] * gv; my += CYF[q] * gv; mz += CZF[q] * gv;
+                    }
+                } else {
+                    for (int q = 0; q < 19; q++) {
+                        int sx = ix - CX[q], sy = iy - CY[q], sz = iz - CZ[q];
+                        float gv;
+                        if (sx >= 0 && sy >= 0 && sz >= 0 && sx < nx && sy < ny && sz < nz) {
+                            int sid = idx(sx, sy, sz);
+                            gv = solid[sid] ? reflected(fo, id, OPP[q])
+                                            : fo[(size_t)sid * 19 + q];
+                        } else {
+                            // Source cell outside the domain: boundary condition.
+                            int axis = (sx < 0 || sx >= nx) ? 0 : (sy < 0 || sy >= ny) ? 1 : 2;
+                            int side = (axis == 0 ? sx : axis == 1 ? sy : sz) < 0 ? 0 : 1;
+                            if (have_global && axis == inlet_axis && side == inlet_side) {
+                                gv = (float)feq_q(q, 1.0, inlet_lat.x, inlet_lat.y, inlet_lat.z);
+                            } else if (have_global && axis == inlet_axis) {
+                                gv = fo[(size_t)id * 19 + q]; // zero-gradient outlet
+                            } else if (face_solid[axis][side]) {
+                                // Slip wall: specular reflection of q across face.
+                                int rc[3] = {CX[q], CY[q], CZ[q]};
+                                rc[axis] = -rc[axis];
+                                int rq = q;
+                                for (int k = 0; k < 19; k++)
+                                    if (CX[k] == rc[0] && CY[k] == rc[1] && CZ[k] == rc[2]) { rq = k; break; }
+                                gv = fo[(size_t)id * 19 + rq];
+                            } else {
+                                Vec3 uf = have_global ? inlet_lat : Vec3{0, 0, 0};
+                                gv = (float)feq_q(q, 1.0, uf.x, uf.y, uf.z); // far-field
+                            }
+                        }
+                        g[q] = gv;
+                        rho_l += gv; mx += CXF[q] * gv; my += CYF[q] * gv; mz += CZF[q] * gv;
+                    }
+                }
+                if (!(rho_l > 0) || !std::isfinite(rho_l)) { nan_seen = true; rho_l = 1; mx = my = mz = 0; }
+                float inv_rho = 1.0f / rho_l;
+                float ux = mx * inv_rho, uy = my * inv_rho, uz = mz * inv_rho;
+                double u2 = (double)ux * ux + (double)uy * uy + (double)uz * uz;
+                if (u2 > local_max_u2) local_max_u2 = u2;
+                float* dst = fn + (size_t)id * 19;
+                if (in_source[id]) {
+                    // Finite-rate fan model: relax the local velocity
+                    // toward the source target instead of resetting it
+                    // outright every step. An instant reset is an
+                    // infinite momentum source -- a jet overlapping the
+                    // body produced Cd > 160 in testing. Relaxation
+                    // (8%/step) lets a real jet develop while keeping
+                    // momentum injection finite and forces physical.
+                    const float k = 0.08f;
+                    float sux = ux + k * (source_vel[id][0] - ux);
+                    float suy = uy + k * (source_vel[id][1] - uy);
+                    float suz = uz + k * (source_vel[id][2] - uz);
+                    float su2 = sux * sux + suy * suy + suz * suz;
+                    for (int q = 0; q < 19; q++) {
+                        float cu = CXF[q] * sux + CYF[q] * suy + CZF[q] * suz;
+                        dst[q] = WF[q] * rho_l * (1.0f + 3.0f * cu + 4.5f * cu * cu - 1.5f * su2);
+                    }
+                    continue;
+                }
+                // Smagorinsky LES: tau_eff from non-equilibrium stress.
+                float fe[19];
+                float pixx = 0, piyy = 0, pizz = 0, pixy = 0, pixz = 0, piyz = 0;
+                float u2f = ux * ux + uy * uy + uz * uz;
+                float base = rho_l * (1.0f - 1.5f * u2f);
+                for (int q = 0; q < 19; q++) {
+                    float cu = CXF[q] * ux + CYF[q] * uy + CZF[q] * uz;
+                    fe[q] = WF[q] * (base + rho_l * (3.0f * cu + 4.5f * cu * cu));
+                    float d = g[q] - fe[q];
+                    pixx += CXF[q] * CXF[q] * d; piyy += CYF[q] * CYF[q] * d;
+                    pizz += CZF[q] * CZF[q] * d; pixy += CXF[q] * CYF[q] * d;
+                    pixz += CXF[q] * CZF[q] * d; piyz += CYF[q] * CZF[q] * d;
+                }
+                float pi_norm = std::sqrt(pixx * pixx + piyy * piyy + pizz * pizz +
+                                          2.0f * (pixy * pixy + pixz * pixz + piyz * piyz));
+                float tau_eff = 0.5f * ((float)tau0 + std::sqrt((float)(tau0 * tau0) +
+                    18.0f * (float)(Cs * Cs) * 1.41421356f * pi_norm * inv_rho));
+                float omega = 1.0f / tau_eff;
+                // Regularized BGK: project the non-equilibrium part onto
+                // its second-order Hermite component (from Pi_neq). This
+                // filters ghost modes and stabilizes tau near 0.5.
+                for (int q = 0; q < 19; q++) {
+                    float f_neq_reg = WF[q] * 4.5f *
+                        ((CXF[q] * CXF[q] - 1.0f / 3.0f) * pixx +
+                         (CYF[q] * CYF[q] - 1.0f / 3.0f) * piyy +
+                         (CZF[q] * CZF[q] - 1.0f / 3.0f) * pizz +
+                         2.0f * CXF[q] * CYF[q] * pixy +
+                         2.0f * CXF[q] * CZF[q] * pixz +
+                         2.0f * CYF[q] * CZF[q] * piyz);
+                    dst[q] = fe[q] + (1.0f - omega) * f_neq_reg;
+                }
+            }
+        }
+        max_u2_per_z[iz] = local_max_u2;
+    }
+}
+Vec3 LbmSolver::instantaneous_force(Vec3* moment_out) const {
+    Vec3 F_lat{}, M_lat{};
+    for (auto& lk : links) {
+        double fv = (double)f_old[(size_t)lk.cell * 19 + lk.dir] +
+                    reflected(f_old.data(), lk.cell, lk.dir);
+        Vec3 fl{CX[lk.dir] * fv, CY[lk.dir] * fv, CZ[lk.dir] * fv};
+        F_lat += fl;
+        M_lat += cross(lk.r, fl);
+    }
+    if (moment_out) *moment_out = M_lat * force_scale;
+    return F_lat * force_scale;
+}
+
+void LbmSolver::snapshot_field(const int sdims[3], float* out,
+                               double& max_vel, double& mean_density) const {
+    max_vel = 0;
     double rho_sum = 0;
     long fluid_cells = 0;
-    for (int iz = 0; iz < nz; iz++) for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+    for (int sz = 0; sz < sdims[2]; sz++)
+    for (int sy = 0; sy < sdims[1]; sy++)
+    for (int sx = 0; sx < sdims[0]; sx++) {
+        // Solver cell nearest the snapshot cell centre (point sample: the
+        // snapshot holds actual solver-cell values, never averaged/faked).
+        int ix = std::min(nx - 1, (int)((sx + 0.5) * nx / sdims[0]));
+        int iy = std::min(ny - 1, (int)((sy + 0.5) * ny / sdims[1]));
+        int iz = std::min(nz - 1, (int)((sz + 0.5) * nz / sdims[2]));
         int id = idx(ix, iy, iz);
+        float* dst = out + ((size_t)(sz * sdims[1] + sy) * sdims[0] + sx) * 4;
         double rho_l = 0, mx = 0, my = 0, mz = 0;
         for (int q = 0; q < 19; q++) {
             double fv = f_old[(size_t)id * 19 + q];
             rho_l += fv; mx += CX[q] * fv; my += CY[q] * fv; mz += CZ[q] * fv;
         }
-        if (!solid[id]) { rho_sum += rho_l; fluid_cells++; }
-        if (field_out) {
-            float* dst = field_out + (size_t)id * 4;
-            if (solid[id] || rho_l <= 0) { dst[0] = dst[1] = dst[2] = dst[3] = 0; }
-            else {
-                dst[0] = (float)(mx / rho_l / vel_scale);
-                dst[1] = (float)(my / rho_l / vel_scale);
-                dst[2] = (float)(mz / rho_l / vel_scale);
-                dst[3] = (float)((rho_l - 1.0) / 3.0 * rho / (vel_scale * vel_scale));
+        if (solid[id] || rho_l <= 0) { dst[0] = dst[1] = dst[2] = dst[3] = 0; continue; }
+        double u = mx / rho_l / vel_scale;
+        double v = my / rho_l / vel_scale;
+        double w = mz / rho_l / vel_scale;
+        dst[0] = (float)u; dst[1] = (float)v; dst[2] = (float)w;
+        dst[3] = (float)((rho_l - 1.0) / 3.0 * rho / (vel_scale * vel_scale));
+        max_vel = std::max(max_vel, std::sqrt(u * u + v * v + w * w));
+        rho_sum += rho_l;
+        fluid_cells++;
+    }
+    mean_density = fluid_cells ? rho_sum / fluid_cells : 0;
+}
+
+void LbmSolver::run() {
+#ifndef __EMSCRIPTEN__
+unsigned hw_threads = std::thread::hardware_concurrency();
+if (hw_threads > 1 && nz >= 8 && N > 20000) pool = std::make_unique<SlabPool>(hw_threads);
+#endif
+for (int step = 0; step < steps; step++) {
+    // Live-session hook (publish / pause / cancel) before the step;
+    // the published field+force are f_old as it stands at steps_done.
+    if (between_steps && !between_steps()) { cancelled = true; break; }
+    // Momentum-exchange force from post-collision distributions.
+    Vec3 M_phys{};
+    Vec3 F_phys = instantaneous_force(&M_phys);
+    window_force_sum += F_phys;
+    window_count++;
+    if (step >= avg_start) {
+        force_avg += F_phys;
+        moment_avg += M_phys;
+        avg_count++;
+    }
+#ifndef __EMSCRIPTEN__
+    if (pool) {
+        const float* fo = f_old.data();
+        float* fn = f_new.data();
+        pool->run([&](int z0, int z1) { step_range(z0, z1, fo, fn); }, nz);
+    } else
+#endif
+        step_range(0, nz, f_old.data(), f_new.data());
+    f_old.swap(f_new);
+    steps_done = step + 1;
+
+    if ((step + 1) % 50 == 0 || step == steps - 1) {
+        double max_u2 = 0;
+        for (double v : max_u2_per_z) max_u2 = std::max(max_u2, v);
+        double max_u_lat = std::sqrt(max_u2);
+        max_vel_phys = max_u_lat / vel_scale;
+        Vec3 window_force = window_count ? window_force_sum / (double)window_count : Vec3{};
+        if (have_prev_window) {
+            double denom = norm(window_force) + 1e-12;
+            residual = norm(window_force - prev_window_force) / denom;
+        }
+        prev_window_force = window_force;
+        have_prev_window = true;
+        window_force_sum = {};
+        window_count = 0;
+        if (nan_seen || !(max_u_lat < 0.45)) { diverged = true; break; }
+        if (progress_cb) {
+            if (progress_cb((double)(step + 1) / steps, residual, progress_user) != 0) {
+                cancelled = true; break;
             }
         }
     }
-    diag[7] = fluid_cells ? rho_sum / fluid_cells : 0;
-    if (cp_out) {
-        for (size_t ti = 0; ti < m->t.size(); ti++) {
-            Vec3 c = (m->v[m->t[ti][0]] + m->v[m->t[ti][1]] + m->v[m->t[ti][2]]) / 3.0;
-            int cx = (int)std::floor((c.x - origin.x) / dx);
-            int cy = (int)std::floor((c.y - origin.y) / dy);
-            int cz = (int)std::floor((c.z - origin.z) / dz);
-            double cp = 0;
-            bool found = false;
-            for (int rad = 0; rad <= 6 && !found; rad++) {
-                double best_d2 = 1e300;
-                for (int jz = cz - rad; jz <= cz + rad; jz++)
-                for (int jy = cy - rad; jy <= cy + rad; jy++)
-                for (int jx = cx - rad; jx <= cx + rad; jx++) {
-                    if (jx < 0 || jy < 0 || jz < 0 || jx >= nx || jy >= ny || jz >= nz) continue;
-                    int id = idx(jx, jy, jz);
-                    if (solid[id]) continue;
-                    Vec3 cc = cell_center(jx, jy, jz);
-                    double d2 = dot(cc - c, cc - c);
-                    if (d2 < best_d2) {
-                        double rho_l = 0;
-                        for (int q = 0; q < 19; q++) rho_l += f_old[(size_t)id * 19 + q];
-                        cp = 2.0 * (rho_l - 1.0) / (3.0 * u_lat_ref * u_lat_ref);
-                        best_d2 = d2;
-                        found = true;
-                    }
+}
+}
+
+void LbmSolver::finalize(double force[3], double moment[3], double diag[8],
+                         float* field_out, double* cp_out) const {
+Vec3 F = avg_count ? force_avg / (double)avg_count : prev_window_force;
+Vec3 M = avg_count ? moment_avg / (double)avg_count : Vec3{};
+force[0] = F.x; force[1] = F.y; force[2] = F.z;
+moment[0] = M.x; moment[1] = M.y; moment[2] = M.z;
+double q_ref = 0.5 * rho * u_ref * u_ref;
+Vec3 up{0, 1, 0};
+if (std::fabs(dot(up, ref_dir)) > 0.95) up = {0, 0, 1};
+Vec3 lift_dir = normalized(up - ref_dir * dot(up, ref_dir));
+diag[0] = steps_done;
+diag[1] = residual;
+diag[2] = dot(F, ref_dir) / (q_ref * ref_area);
+diag[3] = dot(F, lift_dir) / (q_ref * ref_area);
+diag[4] = max_vel_phys;
+    diag[5] = diverged ? 1 : 0;
+    diag[6] = (double)solid_cells;
+// Mean density + field output from final distributions.
+double rho_sum = 0;
+long fluid_cells = 0;
+for (int iz = 0; iz < nz; iz++) for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+    int id = idx(ix, iy, iz);
+    double rho_l = 0, mx = 0, my = 0, mz = 0;
+    for (int q = 0; q < 19; q++) {
+        double fv = f_old[(size_t)id * 19 + q];
+        rho_l += fv; mx += CX[q] * fv; my += CY[q] * fv; mz += CZ[q] * fv;
+    }
+    if (!solid[id]) { rho_sum += rho_l; fluid_cells++; }
+    if (field_out) {
+        float* dst = field_out + (size_t)id * 4;
+        if (solid[id] || rho_l <= 0) { dst[0] = dst[1] = dst[2] = dst[3] = 0; }
+        else {
+            dst[0] = (float)(mx / rho_l / vel_scale);
+            dst[1] = (float)(my / rho_l / vel_scale);
+            dst[2] = (float)(mz / rho_l / vel_scale);
+            dst[3] = (float)((rho_l - 1.0) / 3.0 * rho / (vel_scale * vel_scale));
+        }
+    }
+}
+diag[7] = fluid_cells ? rho_sum / fluid_cells : 0;
+if (cp_out) {
+    for (size_t ti = 0; ti < m->t.size(); ti++) {
+        Vec3 c = (m->v[m->t[ti][0]] + m->v[m->t[ti][1]] + m->v[m->t[ti][2]]) / 3.0;
+        int cx = (int)std::floor((c.x - origin.x) / dx);
+        int cy = (int)std::floor((c.y - origin.y) / dy);
+        int cz = (int)std::floor((c.z - origin.z) / dz);
+        double cp = 0;
+        bool found = false;
+        for (int rad = 0; rad <= 6 && !found; rad++) {
+            double best_d2 = 1e300;
+            for (int jz = cz - rad; jz <= cz + rad; jz++)
+            for (int jy = cy - rad; jy <= cy + rad; jy++)
+            for (int jx = cx - rad; jx <= cx + rad; jx++) {
+                if (jx < 0 || jy < 0 || jz < 0 || jx >= nx || jy >= ny || jz >= nz) continue;
+                int id = idx(jx, jy, jz);
+                if (solid[id]) continue;
+                Vec3 cc = cell_center(jx, jy, jz);
+                double d2 = dot(cc - c, cc - c);
+                if (d2 < best_d2) {
+                    double rho_l = 0;
+                    for (int q = 0; q < 19; q++) rho_l += f_old[(size_t)id * 19 + q];
+                    cp = 2.0 * (rho_l - 1.0) / (3.0 * u_lat_ref * u_lat_ref);
+                    best_d2 = d2;
+                    found = true;
                 }
             }
-            cp_out[ti] = cp;
+        }
+        cp_out[ti] = cp;
+    }
+}
+}
+
+// ---------------------------------------------------------------------------
+// Live session: LbmSolver stepping on a core-owned thread, publishing
+// downsampled snapshots of the real distributions into a double buffer.
+// The solver thread fills the back buffer without holding any lock, then
+// swaps it to front under snap_mu; readers copy the front buffer under the
+// same lock. A swap is therefore the only point where a reader can delay
+// the solver, and the solver can never overwrite a buffer being copied
+// (every swap is serialized with copies, so a buffer only becomes the back
+// buffer after any copy of it has finished).
+// ---------------------------------------------------------------------------
+struct LiveSession {
+    LbmSolver solver;
+    std::thread worker;
+    int sdims[3] = {0, 0, 0};
+    double box[6] = {0, 0, 0, 0, 0, 0};
+
+    std::atomic<int> state{0};  // 0 running, 1 paused, 2 done, 3 cancelled, 4 diverged
+    std::atomic<bool> pause_requested{false};
+    std::atomic<bool> cancel_requested{false};
+
+    std::mutex pause_mu;
+    std::condition_variable pause_cv;
+    bool parked = false;       // guarded by pause_mu
+    bool thread_done = false;  // guarded by pause_mu
+
+    std::mutex snap_mu;
+    std::vector<float> buf[2];
+    double info[2][10] = {};
+    int front_idx = 0;         // guarded by snap_mu
+    int back_idx = 0;          // publisher thread only (start, then worker)
+    uint64_t seq = 0;          // publisher thread only; mirrored in info[9]
+    std::chrono::steady_clock::time_point last_publish{};
+
+    ~LiveSession() {
+        request_cancel();
+        if (worker.joinable()) worker.join();
+    }
+
+    void request_cancel() {
+        {
+            std::lock_guard<std::mutex> lk(pause_mu);
+            cancel_requested = true;
+            pause_requested = false;  // wake a parked solver so it can stop
+        }
+        pause_cv.notify_all();
+    }
+
+    // Copy current solver state into the back buffer and swap it front.
+    // Field and force come from the same distributions (f_old at
+    // steps_done), so info force is the solver force at the reported step.
+    void publish(int state_for_info) {
+        double max_vel = 0, mean_density = 0;
+        solver.snapshot_field(sdims, buf[back_idx].data(), max_vel, mean_density);
+        Vec3 F = solver.instantaneous_force(nullptr);
+        double inf[10] = {(double)solver.steps_done, (double)solver.steps,
+                          solver.residual, F.x, F.y, F.z, max_vel,
+                          (double)state_for_info, mean_density, (double)(seq + 1)};
+        {
+            std::lock_guard<std::mutex> lk(snap_mu);
+            std::memcpy(info[back_idx], inf, sizeof inf);
+            front_idx = back_idx;
+            seq++;
+        }
+        back_idx = 1 - back_idx;
+        last_publish = std::chrono::steady_clock::now();
+    }
+
+    // Solver hook, called before each step on the worker thread.
+    bool between_steps() {
+        if (cancel_requested.load()) return false;
+        bool want_pause = pause_requested.load();
+        auto now = std::chrono::steady_clock::now();
+        // Publish at most every ~50 ms, plus once when parking so the
+        // frozen snapshot is the solver state at the frozen step.
+        if (want_pause || now - last_publish >= std::chrono::milliseconds(50))
+            publish(want_pause ? 1 : 0);
+        if (want_pause) {
+            std::unique_lock<std::mutex> lk(pause_mu);
+            parked = true;
+            state.store(1);
+            pause_cv.notify_all();  // release aero_lbm_live_pause waiter
+            pause_cv.wait(lk, [&] {
+                return !pause_requested.load() || cancel_requested.load();
+            });
+            parked = false;
+            if (!cancel_requested.load()) state.store(0);
+        }
+        return !cancel_requested.load();
+    }
+
+    void thread_main() {
+        solver.run();
+        int final_state = solver.diverged ? 4 : (solver.cancelled ? 3 : 2);
+        // Publish before flipping state: a reader that observes a terminal
+        // state must see the final field/info, never the previous publish
+        // relabelled done/cancelled/diverged.
+        publish(final_state);  // final snapshot: FINAL field, never looped
+        state.store(final_state);
+        {
+            std::lock_guard<std::mutex> lk(pause_mu);
+            parked = false;
+            thread_done = true;
+        }
+        pause_cv.notify_all();
+    }
+};
+
+struct LiveRegistry {
+    std::mutex mu;
+    std::map<int, std::shared_ptr<LiveSession>> sessions;
+    int next_id = 0;  // ids are never reused, so a stale id cannot alias
+};
+LiveRegistry& live_registry() {
+    static LiveRegistry r;
+    return r;
+}
+std::shared_ptr<LiveSession> live_lookup(int id, bool erase = false) {
+    LiveRegistry& r = live_registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    auto it = r.sessions.find(id);
+    if (it == r.sessions.end()) return nullptr;
+    std::shared_ptr<LiveSession> s = it->second;
+    if (erase) r.sessions.erase(it);
+    return s;
+}
+
+} // namespace
+
+extern "C" int aero_lbm(int h, int nx, int ny, int nz,
+                        double domain_x, double domain_y, double domain_z,
+                        double rho, double viscosity, double ref_area, int steps,
+                        const double* sources, int n_sources,
+                        double force[3], double moment[3], double diag[8],
+                        float* field_out, double* cp_out,
+                        aero_progress_cb progress_cb, void* user) {
+    for (int i = 0; i < 3; i++) { force[i] = 0; moment[i] = 0; }
+    for (int i = 0; i < 8; i++) diag[i] = 0;
+    LbmSolver solver;
+    if (!solver.setup(h, nx, ny, nz, domain_x, domain_y, domain_z,
+                      rho, viscosity, ref_area, steps, sources, n_sources))
+        return 1;
+    solver.progress_cb = progress_cb;
+    solver.progress_user = user;
+    solver.run();
+    solver.finalize(force, moment, diag, field_out, cp_out);
+    if (solver.diverged) { set_error("lbm: diverged (max velocity / NaN)"); return 2; }
+    if (solver.cancelled) { set_error("lbm: cancelled by progress callback"); return 3; }
+    return 0;
+}
+
+extern "C" int aero_lbm_live_start(int h, int nx, int ny, int nz,
+                                   double domain_x, double domain_y, double domain_z,
+                                   double rho, double viscosity, double ref_area, int steps,
+                                   const double* sources, int n_sources) {
+    auto session = std::make_shared<LiveSession>();
+    // Setup (voxelization etc.) is synchronous so bad inputs fail here with
+    // -1 and dims/box/initial snapshot are valid as soon as start returns.
+    if (!session->solver.setup(h, nx, ny, nz, domain_x, domain_y, domain_z,
+                               rho, viscosity, ref_area, steps, sources, n_sources))
+        return -1;
+    const LbmSolver& s = session->solver;
+    session->sdims[0] = std::min(nx, 64);
+    session->sdims[1] = std::min(ny, 64);
+    session->sdims[2] = std::min(nz, 64);
+    session->box[0] = s.origin.x;
+    session->box[1] = s.origin.y;
+    session->box[2] = s.origin.z;
+    session->box[3] = s.origin.x + domain_x;
+    session->box[4] = s.origin.y + domain_y;
+    session->box[5] = s.origin.z + domain_z;
+    size_t field_floats = (size_t)session->sdims[0] * session->sdims[1] *
+                          session->sdims[2] * 4;
+    session->buf[0].assign(field_floats, 0.0f);
+    session->buf[1].assign(field_floats, 0.0f);
+    LiveSession* raw = session.get();
+    session->solver.between_steps = [raw] { return raw->between_steps(); };
+    session->publish(0);  // step-0 initial condition, real solver state
+    try {
+        session->worker = std::thread([raw] { raw->thread_main(); });
+    } catch (...) {
+        // e.g. single-threaded wasm build: refuse honestly rather than
+        // pretending to run live.
+        set_error("lbm live: cannot spawn solver thread");
+        return -1;
+    }
+    LiveRegistry& r = live_registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    int id = r.next_id++;
+    r.sessions[id] = session;
+    return id;
+}
+
+extern "C" int aero_lbm_live_dims(int id, int dims[3], double box[6]) {
+    auto session = live_lookup(id);
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    if (dims) for (int i = 0; i < 3; i++) dims[i] = session->sdims[i];
+    if (box) for (int i = 0; i < 6; i++) box[i] = session->box[i];
+    return 0;
+}
+
+extern "C" int aero_lbm_live_snapshot(int id, float* field_out, double info[10]) {
+    auto session = live_lookup(id);
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    std::lock_guard<std::mutex> lk(session->snap_mu);
+    int front = session->front_idx;
+    if (field_out)
+        std::memcpy(field_out, session->buf[front].data(),
+                    session->buf[front].size() * sizeof(float));
+    if (info) {
+        std::memcpy(info, session->info[front], sizeof session->info[front]);
+        // State is the current session state (e.g. paused while the frozen
+        // field is from the park publish); every other field is from the
+        // same publish as the field above.
+        info[7] = (double)session->state.load();
+    }
+    return 0;
+}
+
+extern "C" int aero_lbm_live_pause(int id, int pause) {
+    auto session = live_lookup(id);
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    if (pause) {
+        // Block until the solver has actually parked between steps (or
+        // finished): after pause returns, step and snapshots are frozen.
+        std::unique_lock<std::mutex> lk(session->pause_mu);
+        if (session->thread_done) return 0;
+        session->pause_requested = true;
+        session->pause_cv.wait(lk, [&] {
+            return session->parked || session->thread_done;
+        });
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(session->pause_mu);
+            session->pause_requested = false;
+        }
+        session->pause_cv.notify_all();
+    }
+    return 0;
+}
+
+extern "C" int aero_lbm_live_cancel(int id) {
+    auto session = live_lookup(id);
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    session->request_cancel();
+    return 0;
+}
+
+extern "C" int aero_lbm_live_finish(int id, double force[3], double moment[3],
+                                    double diag[8], double* cp_out) {
+    auto session = live_lookup(id, /*erase=*/true);  // frees the session
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    {
+        // Resume a paused solver so finish can join it; callers that want
+        // to stop early cancel first (then this still exits as cancelled).
+        std::lock_guard<std::mutex> lk(session->pause_mu);
+        session->pause_requested = false;
+    }
+    session->pause_cv.notify_all();
+    if (session->worker.joinable()) session->worker.join();
+    double fbuf[3], mbuf[3], dbuf[8];
+    session->solver.finalize(force ? force : fbuf, moment ? moment : mbuf,
+                             diag ? diag : dbuf, nullptr, cp_out);
+    if (session->solver.diverged) {
+        set_error("lbm: diverged (max velocity / NaN)");
+        return 2;
+    }
+    if (session->solver.cancelled) {
+        set_error("lbm: cancelled");
+        return 3;
+    }
+    return 0;
+}
+
+extern "C" int aero_advect(const float* field, const int dims[3],
+                           const double box[6], float* particles, int n,
+                           double dt) {
+    if (!field || !dims || !box || !particles || n < 0 ||
+        dims[0] < 1 || dims[1] < 1 || dims[2] < 1 ||
+        !(box[3] > box[0]) || !(box[4] > box[1]) || !(box[5] > box[2]) ||
+        !std::isfinite(dt)) {
+        set_error("advect: bad inputs");
+        return -1;
+    }
+    if (n == 0 || dt == 0) return 0;
+    // Trilinear sample of u,v,w; samples sit at snapshot cell centres.
+    // Returns false outside the box (or for non-finite positions).
+    auto sample = [&](double px, double py, double pz, double v[3]) {
+        double p[3] = {px, py, pz};
+        int i0[3], i1[3];
+        double t[3];
+        for (int a = 0; a < 3; a++) {
+            if (!std::isfinite(p[a]) || p[a] < box[a] || p[a] > box[a + 3])
+                return false;
+            double g = (p[a] - box[a]) / (box[a + 3] - box[a]) * dims[a] - 0.5;
+            g = std::max(0.0, std::min(g, (double)dims[a] - 1.0));
+            i0[a] = (int)std::floor(g);
+            if (i0[a] >= dims[a] - 1) { i0[a] = dims[a] - 1; i1[a] = i0[a]; t[a] = 0; }
+            else { i1[a] = i0[a] + 1; t[a] = g - i0[a]; }
+        }
+        v[0] = v[1] = v[2] = 0;
+        for (int cz = 0; cz < 2; cz++)
+        for (int cy = 0; cy < 2; cy++)
+        for (int cx = 0; cx < 2; cx++) {
+            double w = (cx ? t[0] : 1.0 - t[0]) * (cy ? t[1] : 1.0 - t[1]) *
+                       (cz ? t[2] : 1.0 - t[2]);
+            if (w == 0) continue;
+            int ix = cx ? i1[0] : i0[0];
+            int iy = cy ? i1[1] : i0[1];
+            int iz = cz ? i1[2] : i0[2];
+            const float* c = field + ((size_t)(iz * dims[1] + iy) * dims[0] + ix) * 4;
+            v[0] += w * c[0];
+            v[1] += w * c[1];
+            v[2] += w * c[2];
+        }
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+    };
+    const double kNearZero2 = 1e-18;  // (1e-9 m/s)^2: solid / stagnation
+    int moved = 0;
+    for (int i = 0; i < n; i++) {
+        float* p = particles + (size_t)i * 3;
+        double v1[3];
+        if (!sample(p[0], p[1], p[2], v1)) continue;  // outside box: stays
+        if (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2] < kNearZero2)
+            continue;  // solid / near-zero velocity: stays
+        double mid[3] = {p[0] + 0.5 * dt * v1[0], p[1] + 0.5 * dt * v1[1],
+                         p[2] + 0.5 * dt * v1[2]};
+        double v2[3], disp[3];
+        if (!sample(mid[0], mid[1], mid[2], v2)) {
+            // Midpoint left the box: Euler step so the particle leaves too
+            // (caller reseeds) instead of sticking at the face.
+            disp[0] = dt * v1[0]; disp[1] = dt * v1[1]; disp[2] = dt * v1[2];
+        } else if (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2] < kNearZero2) {
+            continue;  // midpoint in solid/stagnation: do not penetrate
+        } else {
+            disp[0] = dt * v2[0]; disp[1] = dt * v2[1]; disp[2] = dt * v2[2];
+        }
+        float np[3] = {(float)(p[0] + disp[0]), (float)(p[1] + disp[1]),
+                       (float)(p[2] + disp[2])};
+        if (np[0] != p[0] || np[1] != p[1] || np[2] != p[2]) {
+            p[0] = np[0]; p[1] = np[1]; p[2] = np[2];
+            moved++;
         }
     }
-    if (diverged) { set_error("lbm: diverged (max velocity / NaN)"); return 2; }
-    if (cancelled) { set_error("lbm: cancelled by progress callback"); return 3; }
-    return 0;
+    return moved;
 }

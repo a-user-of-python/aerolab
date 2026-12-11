@@ -162,10 +162,22 @@ struct ContentView: View {
                 legend
             }
             .padding(10)
-            if state.isRunning {
+            if state.isRunning && state.runningLevel == 3 && state.liveActive {
+                VStack {
+                    Spacer()
+                    LiveRunBanner(state: state)
+                }
+                .padding(10)
+            } else if state.isRunning {
                 VStack {
                     Spacer()
                     runBanner
+                }
+                .padding(10)
+            } else if state.liveFinal {
+                VStack {
+                    Spacer()
+                    LiveFinalBanner(state: state)
                 }
                 .padding(10)
             }

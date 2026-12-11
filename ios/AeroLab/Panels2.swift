@@ -47,6 +47,8 @@ struct SolverPanel: View {
                 if state.stats?.watertight == false {
                     NoteText(text: "Mesh is not watertight: LBM solid detection may leak. Results carry that caveat.")
                 }
+                NoteText(text: "While it runs, the viewport shows the CFD itself: particles advected through the solver's live snapshot field plus a velocity slice plane, with step/residual/lift/drag readouts. Pause freezes solver and particles together; after finish the viewport keeps advecting through the FINAL field, labelled as such.")
+                LiveCFDControls(state: state)
             default:
                 NoteText(text: "3D constant-strength panel method on your mesh (incompressible potential flow, per-triangle Cp) plus vortex-lattice, lifting-line, NACA section and drag-buildup analysis of the wing below. Fast; no separation/stall physics in the panel solve. Panel limitation: no wake and no Kutta condition, so the panel method cannot produce wing lift (its lift/Cl are ~0 by construction) — read wing lift from the VLM diagnostic, and use the panel solve for surface Cp/pressure.")
             }
@@ -92,8 +94,24 @@ struct SolverPanel: View {
                 Text(state.runStatus).font(.footnote)
                     .fixedSize(horizontal: false, vertical: true)
                 if state.runningLevel == 3 {
-                    Button("Cancel run", role: .destructive) { state.cancelRun() }
-                        .buttonStyle(.bordered)
+                    HStack(spacing: 10) {
+                        Button {
+                            state.toggleLivePause()
+                        } label: {
+                            Label(state.livePaused ? "Resume" : "Pause",
+                                  systemImage: state.livePaused ? "play.fill" : "pause.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.liveCancelRequested)
+                        Button("Cancel run", role: .destructive) { state.cancelRun() }
+                            .buttonStyle(.bordered)
+                            .disabled(state.liveCancelRequested)
+                    }
+                    if state.livePaused {
+                        Text("PAUSED — solver and particles are frozen at step \(state.liveStep).")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
                 }
             } else {
                 Button {

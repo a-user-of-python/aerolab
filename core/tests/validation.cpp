@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_checks = 0;
@@ -425,6 +426,246 @@ int main() {
                fmt3("Cd=%.3f (ref 1.0-1.2) res=%.4f solid=%.0f", d[2], d[1], d[6]) +
                fmt(" %.1fs", secs));
         aero_mesh_free(h);
+    }
+
+    // ---- Live CFD view (v1.3): aero_advect + aero_lbm_live_* ----
+    // Expectations are analytic (uniform displacement, solid-body orbit)
+    // or physical (drag sign, Cd range, downstream particle motion), never
+    // derived from the code under test. Live-vs-aero_lbm equality is the
+    // one cross-check: same config must give the same final results.
+    {
+        // Advect: uniform field -> exact displacement; outside stays;
+        // midpoint leaving the box -> Euler step out (caller reseeds).
+        {
+            int dims[3] = {8, 8, 8};
+            double box[6] = {-1, -1, -1, 1, 1, 1};
+            std::vector<float> field(8 * 8 * 8 * 4, 0);
+            for (size_t i = 0; i < 8 * 8 * 8; i++) {
+                field[i * 4 + 0] = 2.0f; field[i * 4 + 1] = -1.0f; field[i * 4 + 2] = 0.5f;
+            }
+            float p[12] = {0, 0, 0,  -0.5f, 0.25f, -0.25f,  2, 0, 0,  0.95f, 0, 0};
+            int moved = aero_advect(field.data(), dims, box, p, 4, 0.1);
+            bool ok = moved == 3 &&
+                      near(p[0], 0.2, 1e-6) && near(p[1], -0.1, 1e-6) && near(p[2], 0.05, 1e-6) &&
+                      near(p[3], -0.3, 1e-6) && near(p[4], 0.15, 1e-6) && near(p[5], -0.2, 1e-6) &&
+                      p[6] == 2 && p[7] == 0 && p[8] == 0 &&
+                      near(p[9], 1.15, 1e-6) && near(p[10], -0.1, 1e-6);
+            report(ok, "advect uniform field exact",
+                   fmt("moved=%.0f (3; outside stays)", (double)moved) +
+                   fmt3(" p0=(%.4f,%.4f,%.4f) expect (0.2,-0.1,0.05)", p[0], p[1], p[2]));
+        }
+        // Advect: solid-body rotation u = omega x r, omega = 1 rad/s about
+        // Z. Trilinear interpolation reproduces a linear field exactly, so
+        // the orbit error is RK2 truncation only: radius/angle analytic.
+        {
+            int dims[3] = {33, 33, 5};
+            double box[6] = {-1, -1, -0.25, 1, 1, 0.25};
+            std::vector<float> field((size_t)33 * 33 * 5 * 4, 0);
+            for (int iz = 0; iz < 5; iz++)
+            for (int iy = 0; iy < 33; iy++)
+            for (int ix = 0; ix < 33; ix++) {
+                double x = -1 + (ix + 0.5) * 2.0 / 33;
+                double y = -1 + (iy + 0.5) * 2.0 / 33;
+                float* c = &field[((size_t)(iz * 33 + iy) * 33 + ix) * 4];
+                c[0] = (float)(-y); c[1] = (float)x; c[2] = 0;
+            }
+            float p[3] = {0.5f, 0, 0};
+            double quarter[2] = {0, 0};
+            for (int i = 1; i <= 628; i++) {
+                aero_advect(field.data(), dims, box, p, 1, 0.01);
+                if (i == 157) { quarter[0] = p[0]; quarter[1] = p[1]; }
+            }
+            // t=1.57: angle 1.57 rad -> (0.5cos, 0.5sin) ~ (0.0004, 0.5).
+            // t=6.28: angle 6.28-2pi = -0.00319 rad, radius still 0.5.
+            double radius = std::sqrt((double)p[0] * p[0] + (double)p[1] * p[1]);
+            double angle = std::atan2((double)p[1], (double)p[0]);
+            bool ok = near(quarter[0], 0.5 * std::cos(1.57), 2e-3) &&
+                      near(quarter[1], 0.5 * std::sin(1.57), 2e-3) &&
+                      near(radius, 0.5, 1e-3) && near(angle, 6.28 - 2 * 3.14159265, 2e-3);
+            report(ok, "advect solid-body rotation orbit",
+                   fmt3("quarter=(%.4f,%.4f) radius=%.5f (0.5)", quarter[0], quarter[1], radius) +
+                   fmt(" angle=%.5f rad (expect -0.00319)", angle));
+        }
+        // Advect: zero field (solid/stagnation) -> no motion at all.
+        {
+            int dims[3] = {4, 4, 4};
+            double box[6] = {-1, -1, -1, 1, 1, 1};
+            std::vector<float> field(4 * 4 * 4 * 4, 0);
+            float p[6] = {0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f};
+            float before[6]; std::memcpy(before, p, sizeof p);
+            int moved = aero_advect(field.data(), dims, box, p, 2, 1.0);
+            report(moved == 0 && std::memcmp(before, p, sizeof p) == 0,
+                   "advect zero field no motion", fmt("moved=%.0f (0)", (double)moved));
+            report(aero_advect(nullptr, dims, box, p, 2, 1.0) == -1 &&
+                   aero_lbm_live_snapshot(999999, nullptr, nullptr) == -1 &&
+                   aero_lbm_live_start(999999, 16, 16, 16, 1, 1, 1, 1.225, 1.81e-5,
+                                       0.1, 10, box, 1) == -1,
+                   "live/advect bad inputs rejected", "rc=-1 for bad field/id/mesh");
+        }
+        // Live session: impulsive-start cylinder (uniform 10 m/s initial
+        // condition, wake develops). Snapshot evolution, pause freeze,
+        // resume to done, finish == aero_lbm on the same config.
+        {
+            int h = aero_mesh_sample("cylinder", 0.1);  // D=0.1, height 0.4, axis Y
+            int tc = aero_mesh_triangle_count(h);
+            double st[16]; aero_mesh_stats(h, st);  // centroid st[8..10]
+            double src[8] = {0, 0, 0, 1, 0, 0, 10, 0};
+            double mu = 1.225 * 10 * 0.1 / 1000.0;  // Re ~ 1000 as above
+            const int NX = 80, NY = 20, NZ = 80, STEPS = 600;
+            int id = aero_lbm_live_start(h, NX, NY, NZ, 0.7, 0.4, 0.7, 1.225, mu,
+                                         0.1 * 0.4, STEPS, src, 1);
+            int dims[3] = {0, 0, 0}; double box[6] = {0};
+            int rc_dims = id >= 0 ? aero_lbm_live_dims(id, dims, box) : -1;
+            bool dims_ok = rc_dims == 0 && dims[0] == 64 && dims[1] == NY && dims[2] == 64 &&
+                           near(box[3] - box[0], 0.7, 1e-12) &&
+                           near(0.5 * (box[0] + box[3]), st[8], 1e-9) &&
+                           near(0.5 * (box[2] + box[5]), st[10], 1e-9);
+            report(id >= 0 && dims_ok, "live dims capped at 64 + box",
+                   fmt3("dims=%.0fx%.0fx%.0f (64 cap)", dims[0], dims[1], dims[2]) +
+                   fmt2(" box_x=[%.3f,%.3f]", box[0], box[3]));
+            size_t nf = (size_t)dims[0] * dims[1] * dims[2] * 4;
+            std::vector<float> field_a(nf), field_b(nf), field_b2(nf);
+            double info_a[10] = {0}, info_b[10] = {0}, info_b2[10] = {0};
+            auto wait_step = [&](double target, double timeout_s) {
+                auto t0 = std::chrono::steady_clock::now();
+                double info[10] = {0};
+                while (std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t0).count() < timeout_s) {
+                    if (aero_lbm_live_snapshot(id, nullptr, info) != 0) return false;
+                    if (info[0] >= target || info[7] >= 2) return info[0] >= target;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return false;
+            };
+            bool got_a = id >= 0 && wait_step(30, 120);
+            if (got_a) aero_lbm_live_snapshot(id, field_a.data(), info_a);
+            bool got_b = id >= 0 && wait_step(200, 120);
+            int rc_pause = id >= 0 ? aero_lbm_live_pause(id, 1) : -1;
+            if (rc_pause == 0) aero_lbm_live_snapshot(id, field_b.data(), info_b);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (rc_pause == 0) aero_lbm_live_snapshot(id, field_b2.data(), info_b2);
+            bool differ = got_a && got_b && info_b[0] > info_a[0] &&
+                          std::memcmp(field_a.data(), field_b.data(),
+                                      nf * sizeof(float)) != 0;
+            report(differ, "live snapshots evolve (real solver state)",
+                   fmt2("step %.0f -> %.0f, fields differ", info_a[0], info_b[0]) +
+                   fmt2(" seq %.0f -> %.0f", info_a[9], info_b[9]));
+            bool frozen = rc_pause == 0 && info_b[7] == 1 && info_b2[7] == 1 &&
+                          info_b[0] == info_b2[0] && info_b[9] == info_b2[9] &&
+                          info_b[3] == info_b2[3] && info_b[4] == info_b2[4] &&
+                          std::memcmp(field_b.data(), field_b2.data(),
+                                      nf * sizeof(float)) == 0;
+            report(frozen, "live pause freezes step + snapshot",
+                   fmt2("step=%.0f state=%.0f (1=paused), byte-identical",
+                        info_b[0], info_b[7]));
+            double qA = 0.5 * 1.225 * 100 * 0.04;  // Cd=1 force scale, N
+            bool phys = info_b[3] > 0.05 * qA && info_b[3] < 10 * qA &&
+                        info_b[6] > 5 && info_b[6] < 30 &&
+                        info_b[8] > 0.95 && info_b[8] < 1.05;
+            report(phys, "live snapshot force/maxvel/density physical",
+                   fmt3("Fx=%.3f N (qA=%.2f) max|u|=%.1f m/s", info_b[3], qA, info_b[6]) +
+                   fmt(" mean_rho_lat=%.4f (~1)", info_b[8]));
+            // Particles advected through the paused snapshot move downstream.
+            {
+                const int NP = 81;
+                std::vector<float> pts(NP * 3);
+                for (int i = 0; i < NP; i++) {
+                    pts[i * 3 + 0] = -0.30f;
+                    pts[i * 3 + 1] = 0;
+                    pts[i * 3 + 2] = -0.25f + 0.5f * i / (NP - 1);
+                }
+                int moved = aero_advect(field_b.data(), dims, box, pts.data(), NP, 0.005);
+                double mean_dx = 0;
+                for (int i = 0; i < NP; i++) mean_dx += pts[i * 3] + 0.30;
+                mean_dx /= NP;
+                report(moved == NP && mean_dx / 0.005 > 5 && mean_dx / 0.005 < 15,
+                       "advect through live snapshot downstream",
+                       fmt3("moved=%.0f/%.0f mean u=%.1f m/s (inlet 10)",
+                            (double)moved, (double)NP, mean_dx / 0.005));
+            }
+            int rc_resume = id >= 0 ? aero_lbm_live_pause(id, 0) : -1;
+            double info_f[10] = {0};
+            bool done = false;
+            {
+                auto t0 = std::chrono::steady_clock::now();
+                while (std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t0).count() < 180) {
+                    if (aero_lbm_live_snapshot(id, nullptr, info_f) != 0) break;
+                    if (info_f[7] >= 2) { done = true; break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            report(rc_resume == 0 && done && info_f[7] == 2 && info_f[0] == STEPS &&
+                   info_f[1] == STEPS && info_f[9] > info_b[9],
+                   "live resume runs to done, final snapshot",
+                   fmt3("step=%.0f/%.0f state=%.0f (2=done)", info_f[0], info_f[1], info_f[7]));
+            std::vector<double> cp_live(tc, 0), cp_sync(tc, 0);
+            double F_live[3], M_live[3], d_live[8];
+            int rc_fin = id >= 0 ? aero_lbm_live_finish(id, F_live, M_live, d_live,
+                                                        cp_live.data()) : -1;
+            report(rc_fin == 0 && d_live[0] == STEPS && d_live[5] == 0 &&
+                   d_live[2] > 0.6 && d_live[2] < 1.8 &&
+                   near(d_live[2], F_live[0] / qA, 1e-9),
+                   "live finish Cd physical + consistent",
+                   fmt3("Cd=%.3f (cyl ref 1.0-1.2) Fx=%.3f N steps=%.0f",
+                        d_live[2], F_live[0], d_live[0]));
+            report(id >= 0 && aero_lbm_live_snapshot(id, nullptr, nullptr) == -1,
+                   "live finish frees session", "snapshot after finish rc=-1");
+            double F_sync[3], M_sync[3], d_sync[8];
+            int rc_sync = aero_lbm(h, NX, NY, NZ, 0.7, 0.4, 0.7, 1.225, mu, 0.1 * 0.4,
+                                   STEPS, src, 1, F_sync, M_sync, d_sync, nullptr,
+                                   cp_sync.data(), nullptr, nullptr);
+            double max_diff = 0;
+            for (int i = 0; i < 3; i++) {
+                max_diff = std::max(max_diff, std::fabs(F_live[i] - F_sync[i]));
+                max_diff = std::max(max_diff, std::fabs(M_live[i] - M_sync[i]));
+            }
+            for (int i = 0; i < 8; i++)
+                max_diff = std::max(max_diff, std::fabs(d_live[i] - d_sync[i]));
+            double cp_diff = 0;
+            for (int i = 0; i < tc; i++)
+                cp_diff = std::max(cp_diff, std::fabs(cp_live[i] - cp_sync[i]));
+            report(rc_sync == 0 && max_diff < 1e-6 && cp_diff < 1e-9,
+                   "live finish matches aero_lbm same config",
+                   fmt2("max force/moment/diag diff=%.3g cp diff=%.3g (expect ~0)",
+                        max_diff, cp_diff));
+            aero_mesh_free(h);
+        }
+        // Live cancel: while running and while paused; finish reports 3.
+        {
+            int h = aero_mesh_sample("cylinder", 0.1);
+            double src[8] = {0, 0, 0, 1, 0, 0, 10, 0};
+            double mu = 1.225 * 10 * 0.1 / 1000.0;
+            for (int trial = 0; trial < 2; trial++) {
+                int id = aero_lbm_live_start(h, 48, 16, 48, 0.7, 0.4, 0.7, 1.225, mu,
+                                             0.04, 100000, src, 1);
+                double info[10] = {0};
+                bool ok = id >= 0;
+                if (ok && trial == 0) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    while (info[0] < 20 && std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - t0).count() < 60) {
+                        aero_lbm_live_snapshot(id, nullptr, info);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    ok = info[0] >= 20;
+                }
+                if (ok && trial == 1) ok = aero_lbm_live_pause(id, 1) == 0;
+                auto t_cancel = std::chrono::steady_clock::now();
+                if (ok) ok = aero_lbm_live_cancel(id) == 0;
+                double F[3], M[3], d[8];
+                int rc = id >= 0 ? aero_lbm_live_finish(id, F, M, d, nullptr) : -1;
+                double secs = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_cancel).count();
+                char name[64];
+                std::snprintf(name, sizeof name, "live cancel %s terminates",
+                              trial == 0 ? "while running" : "while paused");
+                report(ok && rc == 3 && d[0] < 100000 && secs < 10, name,
+                       fmt2("rc=%.0f (3=cancelled) steps_done=%.0f", (double)rc, d[0]) +
+                       fmt(" finish in %.2fs", secs));
+            }
+            aero_mesh_free(h);
+        }
     }
 
     double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
