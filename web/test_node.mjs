@@ -382,14 +382,15 @@ check("fly verdict sane", fly[0] >= 0 && fly[0] <= 5 && fly[2] > 5000,
   const moved3 = core.advect(fu, dims, box, p3, 0.1);
   check("advect outside box: stays put",
     moved3 === 1 && p3[0] === 100 && near(p3[3], 1, 1e-5), `moved=${moved3}`);
-  // Solid-body rotation omega=1 about z (u=-y, v=x at nodes; trilinear
-  // interpolation of this linear field is exact). 100 steps of dt=0.01
-  // from (1,0,0) must land on the analytic orbit at angle 1 rad.
+  // Solid-body rotation omega=1 about z (u=-y, v=x at CELL CENTRES — the
+  // snapshot field convention aero_advect interpolates; trilinear
+  // interpolation of this linear field is then exact). 100 steps of
+  // dt=0.01 from (1,0,0) must land on the analytic orbit at angle 1 rad.
   // RK2 truncation at omega*dt=0.01 is ~1e-4 rad; tolerance 2e-3.
   const fr = new Float32Array(n * 4);
   for (let z = 0; z < 8; z++) for (let y = 0; y < 8; y++) for (let x = 0; x < 16; x++) {
     const i = ((z * 8 + y) * 16 + x) * 4;
-    const px = -4 + x * (8 / 15), py = -2 + y * (4 / 7);
+    const px = -4 + (x + 0.5) * (8 / 16), py = -2 + (y + 0.5) * (4 / 8);
     fr[i] = -py; fr[i + 1] = px;
   }
   const p4 = new Float32Array([1, 0, 0]);
