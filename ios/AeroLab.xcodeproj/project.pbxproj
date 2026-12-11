@@ -1,0 +1,310 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		EF813A2C8E8B12E4481BAC82 /* AeroLabApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED763918818CBBFD2B999EE2 /* AeroLabApp.swift */; };
+		2C3D51BA001EFA78B9F18FF8 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 356FE0D8E7C1532861F53BE3 /* AppState.swift */; };
+		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
+		BDD6612168F3D3B0454E3DFA /* CoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB53F652BBD8A2981F2E137F /* CoreBridge.swift */; };
+		709DDF1583DE248126BFEB69 /* GraphsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DDD3B5C0924A03FC4590574 /* GraphsView.swift */; };
+		5ACB17C789A0D200A987B5B2 /* MetalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0CBC658E2E86E9E3EC8BF56 /* MetalView.swift */; };
+		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
+		530ED78F37C44E78BE35322D /* Panels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1643D3C16DA1340D0F8F3BFE /* Panels.swift */; };
+		EF2C30CFBA963E91BA5FAC85 /* Panels2.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B636D89ED5907119CBD6248 /* Panels2.swift */; };
+		FED3CB7B100CAE6876D20B98 /* Shaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = 4299B2A2A513CAE66DA8B542 /* Shaders.metal */; };
+		A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A790BB479B2477E3A634A1EB /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B3E461458A1A3DD7AA303674 /* AeroLab.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AeroLab.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		5D6B92B6EDCB296D246B8ECB /* AeroLab-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AeroLab-Bridging-Header.h; sourceTree = "<group>"; };
+		ED763918818CBBFD2B999EE2 /* AeroLabApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AeroLabApp.swift; sourceTree = "<group>"; };
+		356FE0D8E7C1532861F53BE3 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		A790BB479B2477E3A634A1EB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		48E0F96C682DC1558B12A4D3 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		CB53F652BBD8A2981F2E137F /* CoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreBridge.swift; sourceTree = "<group>"; };
+		4DDD3B5C0924A03FC4590574 /* GraphsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphsView.swift; sourceTree = "<group>"; };
+		B15A13ACECE86FF5B996CE6C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		D0CBC658E2E86E9E3EC8BF56 /* MetalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalView.swift; sourceTree = "<group>"; };
+		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		1643D3C16DA1340D0F8F3BFE /* Panels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels.swift; sourceTree = "<group>"; };
+		0B636D89ED5907119CBD6248 /* Panels2.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels2.swift; sourceTree = "<group>"; };
+		4299B2A2A513CAE66DA8B542 /* Shaders.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = Shaders.metal; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		BB5D8E872B7D45C0EFD70B64 /* root */ = {
+			isa = PBXGroup;
+			children = (
+				338F54F5772FB8743C011B21,
+				2F3A6B1E78F896718625FF06,
+			);
+			sourceTree = "<group>";
+		};
+		2F3A6B1E78F896718625FF06 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B3E461458A1A3DD7AA303674,
+			);
+			sourceTree = "<group>";
+		};
+		338F54F5772FB8743C011B21 /* AeroLab */ = {
+			isa = PBXGroup;
+			children = (
+				5D6B92B6EDCB296D246B8ECB,
+				ED763918818CBBFD2B999EE2,
+				356FE0D8E7C1532861F53BE3,
+				A790BB479B2477E3A634A1EB,
+				48E0F96C682DC1558B12A4D3,
+				35D315DEBBF45F223B169A61,
+				CB53F652BBD8A2981F2E137F,
+				4DDD3B5C0924A03FC4590574,
+				B15A13ACECE86FF5B996CE6C,
+				D0CBC658E2E86E9E3EC8BF56,
+				C22586ABB49CABC9DB8DB398,
+				1643D3C16DA1340D0F8F3BFE,
+				0B636D89ED5907119CBD6248,
+				4299B2A2A513CAE66DA8B542,
+			);
+			path = AeroLab;
+			sourceTree = "<group>";
+		};
+		35D315DEBBF45F223B169A61 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		960DA5DA797AE33E95F96C62 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C4FCB4D295E9A4C0B19BE326 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		2855FA690B88861129C5DA0D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EF813A2C8E8B12E4481BAC82 /* AeroLabApp.swift in Sources */,
+				2C3D51BA001EFA78B9F18FF8 /* AppState.swift in Sources */,
+				82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */,
+				BDD6612168F3D3B0454E3DFA /* CoreBridge.swift in Sources */,
+				709DDF1583DE248126BFEB69 /* GraphsView.swift in Sources */,
+				5ACB17C789A0D200A987B5B2 /* MetalView.swift in Sources */,
+				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
+				530ED78F37C44E78BE35322D /* Panels.swift in Sources */,
+				EF2C30CFBA963E91BA5FAC85 /* Panels2.swift in Sources */,
+				FED3CB7B100CAE6876D20B98 /* Shaders.metal in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		44E2F10861F0DD72A9F65185 /* AeroLab */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 354589B28580510B6EC24620 /* Build configuration list for PBXNativeTarget "AeroLab" */;
+			buildPhases = (
+				2855FA690B88861129C5DA0D /* Sources */,
+				960DA5DA797AE33E95F96C62 /* Frameworks */,
+				C4FCB4D295E9A4C0B19BE326 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AeroLab;
+			productName = AeroLab;
+			productReference = B3E461458A1A3DD7AA303674 /* AeroLab.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2B006C6794699CC268C41BCF /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					44E2F10861F0DD72A9F65185 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 1F4E3D13C2320EDA50221924 /* Build configuration list for PBXProject "AeroLab" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = BB5D8E872B7D45C0EFD70B64;
+			productRefGroup = 2F3A6B1E78F896718625FF06 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				44E2F10861F0DD72A9F65185 /* AeroLab */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		175DC2F0AAB5D9F96EBB78AF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		F1748C2F7749A7963CDDE935 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		7859C622A3BB02FC3440AB8C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/AeroLab/Core";
+				INFOPLIST_FILE = AeroLab/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.user.aerolab;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "AeroLab/AeroLab-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		7B1E1904F676D29DF8A79272 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/AeroLab/Core";
+				INFOPLIST_FILE = AeroLab/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.user.aerolab;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "AeroLab/AeroLab-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1F4E3D13C2320EDA50221924 /* Build configuration list for PBXProject "AeroLab" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				175DC2F0AAB5D9F96EBB78AF /* Debug */,
+				F1748C2F7749A7963CDDE935 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		354589B28580510B6EC24620 /* Build configuration list for PBXNativeTarget "AeroLab" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7859C622A3BB02FC3440AB8C /* Debug */,
+				7B1E1904F676D29DF8A79272 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 2B006C6794699CC268C41BCF /* Project object */;
+}

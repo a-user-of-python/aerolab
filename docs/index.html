@@ -1,0 +1,1298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AeroLab — Virtual Wind Tunnel</title>
+<style>
+:root{--bg:#0b0f14;--panel:#141b24;--panel2:#1a232f;--text:#f2f6fa;--muted:#b8c6d4;
+--accent:#4fc3f7;--accent2:#ffb74d;--good:#81c784;--bad:#ef9a9a;--border:#33465c}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);
+color:var(--text);font-size:16px;line-height:1.45}
+header{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;padding:.6rem 1rem;
+background:var(--panel);border-bottom:2px solid var(--border)}
+header h1{font-size:1.35rem;margin:0}
+header .sub{color:var(--muted)}
+header .spacer{flex:1}
+#coreBanner{display:none;background:#5d1a1a;color:#fff;padding:.7rem 1rem;font-weight:600}
+#coreBanner.show{display:block}
+#coreStatus{font-weight:600}
+main{display:grid;grid-template-columns:360px 1fr 360px;gap:.6rem;padding:.6rem;align-items:start}
+@media(max-width:1100px){main{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--border);border-radius:10px;
+padding:.7rem .8rem;margin-bottom:.6rem}
+section h2{font-size:1.05rem;margin:.1rem 0 .55rem;color:var(--accent)}
+section h3{font-size:.98rem;margin:.7rem 0 .35rem;color:var(--accent2)}
+label{display:block;margin:.35rem 0 .1rem;color:var(--muted);font-size:.92rem}
+input,select,textarea{width:100%;padding:.42rem .5rem;border-radius:6px;border:1px solid var(--border);
+background:var(--panel2);color:var(--text);font-size:1rem}
+input[type=checkbox]{width:auto}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:.5rem}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:.5rem}
+button{background:#1565c0;color:#fff;border:0;border-radius:7px;padding:.5rem .8rem;
+font-size:.98rem;font-weight:600;cursor:pointer;margin:.25rem .2rem .25rem 0}
+button:hover{background:#1e88e5}
+button:disabled{background:#455a6b;cursor:not-allowed}
+button.secondary{background:#37474f}
+button.danger{background:#8e2424}
+.small{font-size:.88rem;color:var(--muted)}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9rem;white-space:pre-wrap;word-break:break-word}
+#viewWrap{position:sticky;top:.6rem}
+#gl{width:100%;height:min(68vh,720px);min-height:340px;display:block;background:#060a0e;
+border:1px solid var(--border);border-radius:10px;touch-action:none;cursor:grab}
+#gl.drag{outline:3px dashed var(--accent)}
+#legend{display:flex;align-items:center;gap:.5rem;margin-top:.45rem}
+#legendBar{flex:1;height:16px;border:1px solid var(--border);border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.93rem}
+td,th{border-bottom:1px solid var(--border);padding:.28rem .35rem;text-align:left;vertical-align:top}
+td.v{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.result{border-left:4px solid var(--accent);padding:.35rem .55rem;margin:.5rem 0;background:var(--panel2);border-radius:0 8px 8px 0}
+.result h3{margin:.1rem 0 .3rem;color:var(--text)}
+.tag{display:inline-block;background:#26384a;border:1px solid var(--border);border-radius:20px;
+padding:.05rem .55rem;font-size:.82rem;margin-right:.3rem;color:var(--muted)}
+details{margin:.4rem 0}summary{cursor:pointer;font-weight:600;color:var(--accent)}
+progress{width:100%;height:20px}
+.src{border:1px solid var(--border);border-radius:8px;padding:.5rem;margin:.45rem 0;background:var(--panel2)}
+#sweepCanvas{width:100%;height:260px;background:#0d141c;border:1px solid var(--border);border-radius:8px}
+:focus-visible{outline:3px solid var(--accent2);outline-offset:2px}
+.kbd{color:var(--muted);font-size:.88rem}
+</style>
+</head>
+<body>
+<header>
+  <h1>AeroLab</h1><span class="sub">Virtual wind tunnel — one shared C++ core, web edition</span>
+  <span class="spacer"></span>
+  <span id="coreStatus" role="status">Loading simulation core…</span>
+  <label style="margin:0">Units
+    <select id="units" style="width:auto"><option value="si">SI</option><option value="imp">Imperial</option></select>
+  </label>
+</header>
+<div id="coreBanner" role="alert"></div>
+
+<main>
+<div id="leftCol">
+<section aria-label="Model">
+  <h2>1 · Model</h2>
+  <label for="fileInput">Import STL / OBJ / PLY / 3MF (or drag &amp; drop onto the 3D view)</label>
+  <input id="fileInput" type="file" accept=".stl,.obj,.ply,.3mf">
+  <div class="row">
+    <div><label for="sampleKind">Built-in sample</label>
+      <select id="sampleKind">
+        <option value="wing">Wing (tapered NACA 0012)</option>
+        <option value="aircraft">Aircraft (wing+fuselage+tail)</option>
+        <option value="airfoil">Airfoil section (extruded NACA 0012)</option>
+        <option value="sphere">Sphere</option>
+        <option value="cylinder">Cylinder</option>
+        <option value="cube">Cube</option>
+      </select></div>
+    <div><label for="sampleScale">Characteristic size (<span class="u-length">m</span>)</label>
+      <input id="sampleScale" type="number" step="any" value="3" data-u="length"></div>
+  </div>
+  <button id="loadSample">Load sample</button>
+  <div id="meshInfo" class="mono" aria-live="polite">No model loaded yet.</div>
+</section>
+
+<section aria-label="Environment">
+  <h2>2 · Environment &amp; airflow</h2>
+  <div class="row">
+    <div><label for="altitude">Altitude (<span class="u-length">m</span>, ISA)</label>
+      <input id="altitude" type="number" step="any" value="0" data-u="length"></div>
+    <div><label for="speed">Airspeed (<span class="u-speed">m/s</span>)</label>
+      <input id="speed" type="number" step="any" value="30" data-u="speed"></div>
+    <div><label for="aoa">Angle of attack (°)</label>
+      <input id="aoa" type="number" step="any" value="4"></div>
+    <div><label for="beta">Sideslip β (°)</label>
+      <input id="beta" type="number" step="any" value="0"></div>
+    <div><label for="refArea">Reference area (<span class="u-area">m²</span>, 0 = auto)</label>
+      <input id="refArea" type="number" step="any" value="0" data-u="area"></div>
+    <div><label for="refLen">Reference length (<span class="u-length">m</span>, 0 = auto)</label>
+      <input id="refLen" type="number" step="any" value="0" data-u="length"></div>
+  </div>
+  <div id="envInfo" class="mono"></div>
+  <h3>Airflow sources</h3>
+  <p class="small">The first <b>global</b> source sets the freestream for the Level 1/2 solvers.
+  <b>Local</b> sources (jets/fans at a position, radius &gt; 0) act in the Level 3 LBM solver,
+  where all sources interact. Direction is where the air flows <i>toward</i>, in object axes
+  (x aft, y up, z lateral) before AoA/β rotation of the global source.</p>
+  <div id="sourceList"></div>
+  <button id="addSource" class="secondary">+ Add source</button>
+</section>
+
+<section aria-label="Solvers">
+  <h2>3 · Solvers</h2>
+  <p class="small">Every result is labelled with its solver and assumptions. Nothing here is
+  RANS k-ω/SST; Level 3 is lattice-Boltzmann CFD.</p>
+  <h3>Level 1 — fundamentals</h3>
+  <button data-solve="basic">Dynamic pressure · Re · Mach</button>
+  <h3>Level 2 — potential / lifting methods</h3>
+  <button data-solve="panel">3D panel method (mesh)</button>
+  <p class="small">⚠ Panel method limitation: no wake and no Kutta condition, so it cannot
+  produce wing lift (Cl ≈ 0, possibly slightly negative, by construction). Use it for
+  surface Cp / pressure distribution on bluff bodies; use <b>VLM</b> below for wing lift.</p>
+  <div class="row">
+    <div><label for="vlmSpan">Wing span (<span class="u-length">m</span>)</label><input id="vlmSpan" type="number" step="any" value="10" data-u="length"></div>
+    <div><label for="vlmRoot">Root chord (<span class="u-length">m</span>)</label><input id="vlmRoot" type="number" step="any" value="1.6" data-u="length"></div>
+    <div><label for="vlmTip">Tip chord (<span class="u-length">m</span>)</label><input id="vlmTip" type="number" step="any" value="1.0" data-u="length"></div>
+    <div><label for="vlmSweep">Sweep (°)</label><input id="vlmSweep" type="number" step="any" value="0"></div>
+    <div><label for="vlmDihedral">Dihedral (°)</label><input id="vlmDihedral" type="number" step="any" value="3"></div>
+    <div><label for="vlmCd0">Profile Cd₀</label><input id="vlmCd0" type="number" step="any" value="0.008"></div>
+  </div>
+  <button data-solve="vlm">Vortex-lattice (VLM)</button>
+  <button data-solve="ll" class="secondary">Prandtl lifting-line</button>
+  <div class="row">
+    <div><label for="naca">NACA 4-digit section</label><input id="naca" type="text" value="2412" maxlength="4"></div>
+    <div><label for="sectionRe">Section Reynolds (0 = from flow)</label><input id="sectionRe" type="number" step="any" value="0"></div>
+  </div>
+  <button data-solve="section">Airfoil section + boundary layer</button>
+  <button data-solve="drag" class="secondary">Drag buildup (skin friction)</button>
+  <h3>Level 3 — LBM CFD (D3Q19)</h3>
+  <div class="row">
+    <div><label for="lbmPreset">Grid preset</label>
+      <select id="lbmPreset">
+        <option value="64,40,48">Coarse 64×40×48 (fastest)</option>
+        <option value="80,48,64" selected>Medium 80×48×64</option>
+        <option value="112,64,80">Fine 112×64×80 (slow)</option>
+        <option value="144,80,96">Extra fine 144×80×96 (very slow)</option>
+      </select></div>
+    <div><label for="lbmSteps">Time steps</label><input id="lbmSteps" type="number" step="1" value="600"></div>
+    <div><label for="lbmDomain">Domain size × model size</label><input id="lbmDomain" type="number" step="any" value="4"></div>
+  </div>
+  <button data-solve="lbm">Run LBM in worker</button>
+  <button id="lbmCancel" class="danger" disabled>Cancel</button>
+  <progress id="lbmProgress" value="0" max="1" hidden></progress>
+  <div id="lbmStatus" class="small" aria-live="polite"></div>
+</section>
+</div>
+
+<div id="viewWrap">
+<section aria-label="3D view">
+  <h2>Wind tunnel view</h2>
+  <canvas id="gl" aria-label="3D model view. Drag to orbit, right-drag or two fingers to pan, scroll or pinch to zoom."></canvas>
+  <div id="legend"><span id="legendMin">–</span><canvas id="legendBar" width="256" height="16"></canvas><span id="legendMax">–</span>
+    <span id="legendLabel" class="small">no field yet</span></div>
+  <div class="row3">
+    <div><label for="colorMode">Color map</label>
+      <select id="colorMode"><option value="cp">Cp (pressure coefficient)</option>
+      <option value="pressure">Surface pressure</option>
+      <option value="velocity">Surface speed (Bernoulli from Cp)</option>
+      <option value="none">Plain shading</option></select></div>
+    <div><label><input id="showWire" type="checkbox"> Wireframe</label>
+      <label><input id="showStream" type="checkbox" checked> Streamlines (after LBM)</label></div>
+    <div><label><input id="showForces" type="checkbox" checked> Force vectors</label>
+      <button id="resetCam" class="secondary">Reset camera</button></div>
+  </div>
+  <p class="kbd">Drag: orbit · Right-drag / Shift-drag: pan · Wheel / pinch: zoom · Drop a model file anywhere on the view.
+  Axes: <span style="color:#ef5350">x aft</span>, <span style="color:#66bb6a">y up</span>, <span style="color:#42a5f5">z lateral</span>.
+  Orange arrow: wind. Green: lift, red: drag, white: total force (when a solver has run).</p>
+</section>
+
+<section aria-label="Angle of attack sweep">
+  <h2>AoA sweep (VLM)</h2>
+  <div class="row3">
+    <div><label for="sweepMin">α min (°)</label><input id="sweepMin" type="number" step="any" value="-4"></div>
+    <div><label for="sweepMax">α max (°)</label><input id="sweepMax" type="number" step="any" value="16"></div>
+    <div><label for="sweepN">Points</label><input id="sweepN" type="number" step="1" value="21"></div>
+  </div>
+  <button id="runSweep">Run sweep</button>
+  <canvas id="sweepCanvas" width="800" height="400" aria-label="Chart of lift and drag coefficients versus angle of attack"></canvas>
+  <div id="sweepInfo" class="small">Uses the VLM wing parameters on the left. Linear method — no stall model; treat high-α points with suspicion.</div>
+</section>
+</div>
+
+<div id="rightCol">
+<section aria-label="Results">
+  <h2>Results</h2>
+  <div id="results"><p class="small">No solver has run yet. Results appear here, labelled by solver.</p></div>
+  <button id="exportCsv" class="secondary">Export results + sweep as CSV</button>
+  <button id="clearResults" class="secondary">Clear</button>
+</section>
+
+<section aria-label="Will it fly">
+  <h2>Will it fly?</h2>
+  <div class="row">
+    <div><label for="flyMass">Mass (<span class="u-mass">kg</span>)</label><input id="flyMass" type="number" step="any" value="600" data-u="mass"></div>
+    <div><label for="flyArea">Wing area (<span class="u-area">m²</span>)</label><input id="flyArea" type="number" step="any" value="13" data-u="area"></div>
+    <div><label for="flyCl">Cl at cruise</label><input id="flyCl" type="number" step="any" value="0.5"></div>
+    <div><label for="flyCd">Cd at cruise</label><input id="flyCd" type="number" step="any" value="0.04"></div>
+    <div><label for="flyClMax">Cl max</label><input id="flyClMax" type="number" step="any" value="1.4"></div>
+    <div><label for="flyThrust">Thrust available (<span class="u-force">N</span>)</label><input id="flyThrust" type="number" step="any" value="2500" data-u="force"></div>
+    <div><label for="flyCg">CG from LE (<span class="u-length">m</span>)</label><input id="flyCg" type="number" step="any" value="0.35" data-u="length"></div>
+    <div><label for="flyMac">Mean aero chord (<span class="u-length">m</span>)</label><input id="flyMac" type="number" step="any" value="1.3" data-u="length"></div>
+    <div><label for="flyNp">Neutral point from LE (<span class="u-length">m</span>)</label><input id="flyNp" type="number" step="any" value="0.55" data-u="length"></div>
+    <div><label for="flyEta">Prop efficiency (0–1)</label><input id="flyEta" type="number" step="any" value="0.8"></div>
+  </div>
+  <button id="runFly">Assess</button>
+  <div id="flyOut" aria-live="polite"></div>
+</section>
+
+<section aria-label="Project">
+  <h2>Project</h2>
+  <button id="saveLocal" class="secondary">Save to browser</button>
+  <button id="loadLocal" class="secondary">Load from browser</button>
+  <button id="saveFile" class="secondary">Download JSON</button>
+  <label for="projectFile">Load project JSON</label>
+  <input id="projectFile" type="file" accept=".json,application/json">
+  <div id="projectInfo" class="small"></div>
+</section>
+
+<section aria-label="Learn">
+  <h2>Learn</h2>
+  <details><summary>What do the solver levels mean?</summary>
+  <p><b>Level 1</b> is textbook fundamentals: ISA atmosphere, dynamic pressure q = ½ρV²,
+  Reynolds number (inertia vs viscosity) and Mach number. <b>Level 2</b> methods assume
+  incompressible, inviscid potential flow (panel method, vortex lattice, lifting line) plus
+  integral boundary-layer estimates — fast and often accurate for attached flow, blind to
+  separation and stall. <b>Level 3</b> is lattice-Boltzmann CFD: a weakly compressible
+  Navier–Stokes solver on a Cartesian grid with the model immersed as solid cells. It sees
+  wakes and separation qualitatively, but grid resolution limits accuracy. It is not RANS
+  k-ω/SST.</p></details>
+  <details><summary>Reading Cp, lift and drag</summary>
+  <p>Cp = (p − p<sub>∞</sub>)/q. Suction (negative Cp, blue) on a wing's top surface is what
+  mostly lifts it; Cp = 1 is a stagnation point. Lift and drag here are the components of the
+  air's force on the model perpendicular/parallel to the wind. Coefficients divide by q·S<sub>ref</sub>,
+  so always check which reference area was used.</p></details>
+  <details><summary>Why do panel and LBM disagree?</summary>
+  <p>The panel method here has no wake and no Kutta condition, so it cannot generate wing
+  lift at all: panel Cl on a wing comes out ≈ 0 (possibly slightly negative) by construction.
+  That is a known limitation of this solver, not a result — use the vortex-lattice (VLM)
+  solver for wing lift. The panel method is still useful for surface Cp / pressure
+  distribution, especially on bluff bodies (e.g. a sphere, where Cp<sub>min</sub> ≈ −1.29).
+  It also has no viscosity: no skin friction, no separation, and pressure drag on a
+  streamlined body near zero (d'Alembert's paradox). LBM includes viscosity and a wake, so
+  it reports more drag — and more grid error.</p></details>
+  <details><summary>Multiple airflow sources</summary>
+  <p>Local sources model fans/jets blowing at part of the model. Only the LBM solver sees them
+  interact with the freestream and each other; Level 1/2 use the global source alone, and say so.</p></details>
+  <details><summary>Honest limits</summary>
+  <p>Imported meshes should be watertight for panel/LBM forces to be meaningful — the mesh
+  report flags boundary/non-manifold edges. Units of imported files are assumed to be metres.
+  Nothing on this page is a substitute for wind-tunnel or flight testing.</p></details>
+</section>
+</div>
+</main>
+<script>
+"use strict";
+/* AeroLab web app. Physics: shared C++ core compiled to WebAssembly
+   (aerocore.js + aerocore.wasm, built by web/build_wasm.sh / CI).
+   This file contains NO physics of its own beyond unit conversion,
+   colour mapping and streamline tracing through the core's LBM field.
+   If the core fails to load, the page says so and computes nothing. */
+
+/* ---------- pure helpers (unit-tested in web/test_node.mjs) ---------- */
+const Pure = {
+  clamp:(x,a,b)=>Math.min(b,Math.max(a,x)),
+  // Turbo-like colour map, t in [0,1] -> [r,g,b] 0..1 (blue low, red high)
+  colormap(t){
+    t=Pure.clamp(t,0,1);
+    const stops=[[0.19,0.07,0.55],[0.13,0.35,0.85],[0.10,0.75,0.80],[0.25,0.85,0.35],
+                 [0.95,0.90,0.20],[0.98,0.50,0.10],[0.75,0.08,0.05]];
+    const x=t*(stops.length-1), i=Math.min(stops.length-2,Math.floor(x)), f=x-i;
+    return [0,1,2].map(k=>stops[i][k]+(stops[i+1][k]-stops[i][k])*f);
+  },
+  // unit factors: SI value = display value * factor (imperial display)
+  unitFactor:{length:0.3048, speed:0.44704, area:0.09290304, mass:0.45359237, force:4.4482216153, pressure:6894.757},
+  unitLabel:{si:{length:"m",speed:"m/s",area:"m²",mass:"kg",force:"N",pressure:"Pa"},
+             imp:{length:"ft",speed:"mph",area:"ft²",mass:"lb",force:"lbf",pressure:"psi"}},
+  fmt(x,digits){ if(!isFinite(x)) return "—";
+    const d=(digits===undefined)?4:digits;
+    if(x!==0 && (Math.abs(x)>=1e6||Math.abs(x)<1e-3)) return x.toExponential(3);
+    return Number(x.toPrecision(d)).toString(); },
+  // wind vector (air velocity relative to object, core frame x aft/y up/z lateral)
+  // for freestream speed V at angle of attack a and sideslip b (degrees).
+  // Matches the core VLM convention vinf=(V cos a, V sin a, 0).
+  windVector(V,aoaDeg,betaDeg){
+    const a=aoaDeg*Math.PI/180, b=betaDeg*Math.PI/180;
+    return [V*Math.cos(a)*Math.cos(b), V*Math.sin(a)*Math.cos(b), V*Math.sin(b)];
+  },
+  // lift/drag axes from wind vector: drag along wind, lift = up-ish perpendicular
+  liftDrag(force,wind){
+    const w=Math.hypot(...wind)||1, d=wind.map(x=>x/w);
+    // lift dir = normalize(cross(cross(d, worldUp?)...)) use side = d x z, lift = side x d
+    let side=[d[1]*0-d[2]*1, d[2]*0-d[0]*0, d[0]*1-d[1]*0]; // d x up(0,1,0) = (-dz, 0, dx)
+    const sm=Math.hypot(...side);
+    side = sm>1e-9 ? side.map(x=>x/sm) : [0,0,1];
+    const lift=[side[1]*d[2]-side[2]*d[1], side[2]*d[0]-side[0]*d[2], side[0]*d[1]-side[1]*d[0]];
+    const dot=(u,v)=>u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+    return {drag:dot(force,d), lift:dot(force,lift), side:dot(force,side),
+            dragDir:d, liftDir:lift, sideDir:side};
+  },
+  csvEscape(s){ s=String(s); return /[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s; },
+  toCsv(rows){ return rows.map(r=>r.map(Pure.csvEscape).join(",")).join("\n")+"\n"; },
+  // trilinear sample of LBM field. Layout assumed (see web/README.md):
+  // index = ((z*ny)+y)*nx+x, 4 floats per cell (u,v,w,p), domain box centred
+  // on mesh centroid. Returns [u,v,w,p] or null outside.
+  sampleField(field,nx,ny,nz,dom,centroid,p){
+    const fx=(p[0]-centroid[0])/dom[0]+0.5, fy=(p[1]-centroid[1])/dom[1]+0.5,
+          fz=(p[2]-centroid[2])/dom[2]+0.5;
+    const gx=fx*(nx-1), gy=fy*(ny-1), gz=fz*(nz-1);
+    if(gx<0||gy<0||gz<0||gx>nx-1||gy>ny-1||gz>nz-1) return null;
+    const x0=Math.min(nx-2,Math.floor(gx)), y0=Math.min(ny-2,Math.floor(gy)),
+          z0=Math.min(nz-2,Math.floor(gz));
+    const tx=gx-x0, ty=gy-y0, tz=gz-z0, out=[0,0,0,0];
+    for(let dz=0;dz<2;dz++)for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){
+      const w=(dx?tx:1-tx)*(dy?ty:1-ty)*(dz?tz:1-tz);
+      const idx=(((z0+dz)*ny+(y0+dy))*nx+(x0+dx))*4;
+      for(let k=0;k<4;k++) out[k]+=w*field[idx+k];
+    }
+    return out;
+  },
+  // RK2 streamline through the LBM field from seed, step ds (m), maxSteps.
+  streamline(field,nx,ny,nz,dom,centroid,seed,ds,maxSteps){
+    const pts=[seed.slice()]; let p=seed.slice();
+    for(let i=0;i<maxSteps;i++){
+      const s=Pure.sampleField(field,nx,ny,nz,dom,centroid,p);
+      if(!s) break;
+      const sp=Math.hypot(s[0],s[1],s[2]); if(sp<1e-6) break;
+      const mid=[p[0]+s[0]/sp*ds/2, p[1]+s[1]/sp*ds/2, p[2]+s[2]/sp*ds/2];
+      const s2=Pure.sampleField(field,nx,ny,nz,dom,centroid,mid)||s;
+      const sp2=Math.hypot(s2[0],s2[1],s2[2]); if(sp2<1e-6) break;
+      p=[p[0]+s2[0]/sp2*ds, p[1]+s2[1]/sp2*ds, p[2]+s2[2]/sp2*ds];
+      pts.push(p.slice());
+    }
+    return pts;
+  },
+  // average per-triangle scalars onto vertices (for per-vertex colour)
+  triToVertex(triVals,indices,vc){
+    const sum=new Float64Array(vc), cnt=new Float64Array(vc);
+    for(let t=0;t<triVals.length;t++) for(let k=0;k<3;k++){
+      const v=indices[t*3+k]; if(v<vc){sum[v]+=triVals[t];cnt[v]++;}
+    }
+    const out=new Float64Array(vc);
+    for(let i=0;i<vc;i++) out[i]=cnt[i]?sum[i]/cnt[i]:0;
+    return out;
+  }
+};
+if(typeof globalThis!=="undefined") globalThis.AeroLabPure=Pure;
+
+/* ---------- core wrapper over the Emscripten module ---------- */
+function wrapCore(M){
+  const cw=(n,r,a)=>M.cwrap(n,r,a);
+  const F={
+    version:cw("aero_version","string",[]),
+    lastError:cw("aero_last_error","string",[]),
+    isa:cw("aero_isa",null,["number","number"]),
+    basic:cw("aero_basic",null,Array(8).fill("number")),
+    meshLoad:cw("aero_mesh_load","number",["string","number","number"]),
+    meshSample:cw("aero_mesh_sample","number",["string","number"]),
+    meshFree:cw("aero_mesh_free",null,["number"]),
+    meshVC:cw("aero_mesh_vertex_count","number",["number"]),
+    meshTC:cw("aero_mesh_triangle_count","number",["number"]),
+    meshCopy:cw("aero_mesh_copy",null,["number","number","number"]),
+    meshStats:cw("aero_mesh_stats",null,["number","number"]),
+    panel:cw("aero_panel","number",["number","number","number","number","number","number","number","number","number","number"]),
+    vlm:cw("aero_vlm","number",[...Array(9).fill("number"),"number","number","number","number"]),
+    liftingLine:cw("aero_lifting_line","number",[...Array(5).fill("number"),"number"]),
+    section:cw("aero_section","number",["string","number","number","number"]),
+    dragBuildup:cw("aero_drag_buildup","number",[...Array(8).fill("number"),"number"]),
+    lbm:cw("aero_lbm","number",["number","number","number","number","number","number","number",
+      "number","number","number","number","number","number","number","number","number","number","number","number","number"]),
+    fly:cw("aero_fly",null,["number","number"])
+  };
+  function allocDoubles(n){ const p=M._malloc(n*8); if(!p) throw new Error("core out of memory"); return p; }
+  function readDoubles(p,n){ return Array.from(M.HEAPF64.subarray(p/8,p/8+n)); }
+  function withDoubles(n,fn){ const p=allocDoubles(n);
+    try{ return fn(p,()=>readDoubles(p,n)); } finally{ M._free(p); } }
+  return {
+    module:M, version:()=>F.version(), lastError:()=>F.lastError(),
+    isa(alt){ return withDoubles(6,(p,read)=>{F.isa(alt,p);return read();}); },
+    basic(rho,V,mu,a,refArea,refLen,cd,cl){
+      return withDoubles(5,(p,read)=>{F.basic(rho,V,mu,a,refArea,refLen,cd,cl,p);return read();}); },
+    meshLoad(format,bytes){
+      const p=M._malloc(bytes.length); if(!p) throw new Error("core out of memory");
+      try{ M.HEAPU8.set(bytes,p); return F.meshLoad(format,p,bytes.length); }
+      finally{ M._free(p); } },
+    meshSample:(kind,scale)=>F.meshSample(kind,scale),
+    meshFree:h=>F.meshFree(h),
+    meshData(h){
+      const vc=F.meshVC(h), tc=F.meshTC(h);
+      const pp=M._malloc(Math.max(4,vc*3*4)), ip=M._malloc(Math.max(4,tc*3*4));
+      try{ F.meshCopy(h,pp,ip);
+        return {vc,tc,
+          positions:new Float32Array(M.HEAPF32.subarray(pp/4,pp/4+vc*3)),
+          indices:new Uint32Array(M.HEAPU32.subarray(ip/4,ip/4+tc*3))};
+      } finally{ M._free(pp); M._free(ip); } },
+    meshStats(h){ return withDoubles(16,(p,read)=>{F.meshStats(h,p);return read();}); },
+    panel(h,wind,rho,refArea,tc){
+      const cp=M._malloc(Math.max(8,tc*8));
+      try{ return withDoubles(10,(p,read)=>{
+        const rc=F.panel(h,wind[0],wind[1],wind[2],rho,refArea,cp,p,p+24,p+48);
+        const v=read();
+        return {rc, cp:new Float64Array(M.HEAPF64.subarray(cp/8,cp/8+tc)),
+                force:v.slice(0,3), moment:v.slice(3,6), diag:v.slice(6,10)};
+      }); } finally{ M._free(cp); } },
+    vlm(span,root,tip,sweep,dih,alpha,V,rho,cd0,nSpan,nChord){
+      const sp=M._malloc(Math.max(8,nSpan*8));
+      try{ return withDoubles(10,(p,read)=>{
+        const rc=F.vlm(span,root,tip,sweep,dih,alpha,V,rho,cd0,nSpan,nChord,sp,p);
+        return {rc, out:read(), spanwiseCl:Array.from(M.HEAPF64.subarray(sp/8,sp/8+nSpan))};
+      }); } finally{ M._free(sp); } },
+    liftingLine(span,root,tip,alpha,cla){
+      return withDoubles(6,(p,read)=>({rc:F.liftingLine(span,root,tip,alpha,cla,p),out:read()})); },
+    section(naca,alpha,re){
+      return withDoubles(10,(p,read)=>({rc:F.section(naca,alpha,re,p),out:read()})); },
+    dragBuildup(re,wet,ref,ff,cl,ar,e,q){
+      return withDoubles(6,(p,read)=>({rc:F.dragBuildup(re,wet,ref,ff,cl,ar,e,q,p),out:read()})); },
+    fly(inp){ const pin=allocDoubles(12);
+      try{ M.HEAPF64.set(inp,pin/8);
+        return withDoubles(12,(p,read)=>{F.fly(pin,p);return read();});
+      } finally{ M._free(pin); } },
+    // opts: {nx,ny,nz,dom:[x,y,z],rho,mu,refArea,steps,sources:Float64Array(n*8),tc,onProgress}
+    // mu = DYNAMIC viscosity (Pa*s), per aerocore.h aero_lbm contract -- NOT nu=mu/rho.
+    lbm(h,o){
+      const nSrc=o.sources.length/8;
+      const srcP=M._malloc(Math.max(8,o.sources.length*8));
+      const fieldP=M._malloc(o.nx*o.ny*o.nz*4*4);
+      const cpP=M._malloc(Math.max(8,o.tc*8));
+      let cbPtr=0;
+      if(o.onProgress && M.addFunction){
+        cbPtr=M.addFunction((frac,res)=>o.onProgress(frac,res)?1:0,"iddi");
+      }
+      try{
+        M.HEAPF64.set(o.sources,srcP/8);
+        return withDoubles(14,(p,read)=>{
+          const rc=F.lbm(h,o.nx,o.ny,o.nz,o.dom[0],o.dom[1],o.dom[2],o.rho,o.mu,
+            o.refArea,o.steps,srcP,nSrc,p,p+24,p+48,fieldP,cpP,cbPtr,0);
+          const v=read();
+          return {rc, force:v.slice(0,3), moment:v.slice(3,6), diag:v.slice(6,14),
+            field:new Float32Array(M.HEAPF32.subarray(fieldP/4,fieldP/4+o.nx*o.ny*o.nz*4)),
+            cp:new Float64Array(M.HEAPF64.subarray(cpP/8,cpP/8+o.tc))};
+        });
+      } finally{ M._free(srcP); M._free(fieldP); M._free(cpP);
+        if(cbPtr && M.removeFunction) M.removeFunction(cbPtr); } }
+  };
+}
+if(typeof globalThis!=="undefined") globalThis.AeroLabWrapCore=wrapCore;
+</script>
+<script>
+"use strict";
+/* ---------- app state + UI (browser only) ---------- */
+const $=id=>document.getElementById(id);
+const S={ core:null, handle:-1, mesh:null, stats:null, meshName:"", meshBytes:null,
+  meshFormat:null, sample:null, cpTri:null, cpLabel:"", field:null, fieldMeta:null,
+  forceVec:null, windVec:[1,0,0], results:[], sweep:[], units:"si",
+  sources:[{name:"Freestream",kind:"global",speed:30,dir:[1,0,0],center:[0,0,0],radius:0}],
+  cam:{az:-0.7,el:0.45,dist:8,target:[0,0,0]}, lbmWorker:null };
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function num(id){ const v=parseFloat($(id).value); return isFinite(v)?v:0; }
+function si(id){ const el=$(id), v=num(id), u=el.dataset.u;
+  return (u&&S.units==="imp")?v*Pure.unitFactor[u]:v; }
+function setSI(id,v){ const el=$(id), u=el.dataset.u;
+  el.value=(u&&S.units==="imp")?v/Pure.unitFactor[u]:v; }
+function uLabel(kind){ return Pure.unitLabel[S.units][kind]; }
+function conv(kind,vSI){ return S.units==="imp"?vSI/Pure.unitFactor[kind]:vSI; }
+function fmtU(kind,vSI,d){ return Pure.fmt(conv(kind,vSI),d)+" "+uLabel(kind); }
+function fmtP(pa){ return S.units==="imp"?Pure.fmt(pa/6894.757)+" psi":Pure.fmt(pa)+" Pa"; }
+
+function setCoreStatus(ok,msg){
+  $("coreStatus").textContent=msg;
+  const b=$("coreBanner");
+  if(ok){ b.className=""; b.textContent=""; }
+  else{ b.className="show";
+    b.textContent="⚠ Simulation core not loaded — no results can be computed. "+msg+
+      " (aerocore.js / aerocore.wasm are produced by web/build_wasm.sh or CI and must sit beside this page.)"; }
+  document.querySelectorAll("[data-solve]").forEach(btn=>btn.disabled=!ok);
+  $("loadSample").disabled=!ok; $("runSweep").disabled=!ok; $("runFly").disabled=!ok;
+}
+async function loadCore(){
+  try{
+    await new Promise((res,rej)=>{
+      const s=document.createElement("script"); s.src="aerocore.js";
+      s.onload=res; s.onerror=()=>rej(new Error("aerocore.js not found beside index.html"));
+      document.head.appendChild(s); });
+    if(typeof createAeroCore!=="function") throw new Error("aerocore.js did not define createAeroCore()");
+    const M=await createAeroCore();
+    S.core=wrapCore(M);
+    setCoreStatus(true,"Core ready · "+S.core.version());
+    refreshEnv();
+    await loadSample(); // default wing so first paint shows a model
+  }catch(e){ setCoreStatus(false,String(e&&e.message||e)); }
+}
+
+/* ---------- environment / derived inputs ---------- */
+function env(){
+  const alt=si("altitude"), isa=S.core?S.core.isa(alt):null;
+  const g=S.sources.find(s=>s.kind==="global")||S.sources[0];
+  const V=g?g.speed:si("speed");
+  const wind=Pure.windVector(V,num("aoa"),num("beta"));
+  // rotate global source base direction: sources store dir; if not +x, apply same
+  // AoA/beta rotation to it via wind of unit speed then blend by using dir directly
+  // when user edited it away from +x.
+  let w=wind;
+  if(g && (Math.abs(g.dir[0]-1)>1e-9||Math.abs(g.dir[1])>1e-9||Math.abs(g.dir[2])>1e-9)){
+    const a=num("aoa")*Math.PI/180,b=num("beta")*Math.PI/180;
+    const d=g.dir, m=Math.hypot(...d)||1, u=d.map(x=>x/m);
+    // rotate about z by +a (nose up => wind gains +y), then about y by -b (wind gains +z)
+    let r=[u[0]*Math.cos(a)-u[1]*Math.sin(a),u[0]*Math.sin(a)+u[1]*Math.cos(a),u[2]];
+    r=[r[0]*Math.cos(b)+r[2]*Math.sin(b),r[1],-r[0]*Math.sin(b)+r[2]*Math.cos(b)];
+    w=r.map(x=>x*V);
+  }
+  let refArea=si("refArea"), refLen=si("refLen");
+  if(S.stats){
+    const dx=S.stats[3]-S.stats[0],dy=S.stats[4]-S.stats[1],dz=S.stats[5]-S.stats[2];
+    if(!(refArea>0)) refArea=Math.max(1e-9,dx*dz); // planform x*z footprint (x aft, z span)
+    if(!(refLen>0)) refLen=Math.max(1e-9,dx);
+  }
+  return {alt,isa,rho:isa?isa[0]:0,mu:isa?isa[3]:0,sound:isa?isa[4]:0,
+          pInf:isa?isa[2]:0,V,wind:w,refArea,refLen};
+}
+function refreshEnv(){
+  if(!S.core){ $("envInfo").textContent=""; return; }
+  const e=env(), q=0.5*e.rho*e.V*e.V;
+  $("envInfo").textContent=
+    `ISA @ ${fmtU("length",e.alt)}: ρ=${Pure.fmt(e.rho)} kg/m³, T=${Pure.fmt(e.isa[1])} K, `+
+    `p=${fmtP(e.pInf)}, a=${fmtU("speed",e.sound)}\n`+
+    `q=${fmtP(q)}, M=${Pure.fmt(e.V/e.sound)}, S_ref=${fmtU("area",e.refArea)}, L_ref=${fmtU("length",e.refLen)}`;
+  S.windVec=e.wind; draw();
+}
+
+/* ---------- sources UI ---------- */
+function renderSources(){
+  const host=$("sourceList"); host.innerHTML="";
+  S.sources.forEach((s,i)=>{
+    const d=document.createElement("div"); d.className="src";
+    d.innerHTML=`<div class="row"><div><label>Name</label>
+      <input data-k="name" value="${esc(s.name)}"></div>
+      <div><label>Kind</label><select data-k="kind">
+        <option value="global" ${s.kind==="global"?"selected":""}>Global (freestream)</option>
+        <option value="local" ${s.kind==="local"?"selected":""}>Local jet/fan (LBM)</option></select></div></div>
+      <div class="row3">
+      <div><label>Speed (${uLabel("speed")})</label><input data-k="speed" type="number" step="any" value="${conv("speed",s.speed)}"></div>
+      <div><label>Radius (${uLabel("length")}, local)</label><input data-k="radius" type="number" step="any" value="${conv("length",s.radius)}"></div>
+      <div><label>&nbsp;</label><button class="danger" data-act="del">Remove</button></div></div>
+      <div class="row3">${["dir x","dir y","dir z"].map((L,k)=>
+        `<div><label>${L}</label><input data-k="dir${k}" type="number" step="any" value="${s.dir[k]}"></div>`).join("")}</div>
+      <div class="row3">${["center x","center y","center z"].map((L,k)=>
+        `<div><label>${L} (${uLabel("length")})</label><input data-k="c${k}" type="number" step="any" value="${conv("length",s.center[k])}"></div>`).join("")}</div>`;
+    d.addEventListener("input",ev=>{
+      const k=ev.target.dataset.k; if(!k) return; const v=ev.target.value;
+      if(k==="name") s.name=v;
+      else if(k==="kind"){ s.kind=v; if(v==="global") s.radius=0; renderSources(); }
+      else if(k==="speed") s.speed=parseFloat(v)*(S.units==="imp"?Pure.unitFactor.speed:1)||0;
+      else if(k==="radius") s.radius=parseFloat(v)*(S.units==="imp"?Pure.unitFactor.length:1)||0;
+      else if(k.startsWith("dir")) s.dir[+k[3]]=parseFloat(v)||0;
+      else if(k.startsWith("c")) s.center[+k[1]]=(parseFloat(v)||0)*(S.units==="imp"?Pure.unitFactor.length:1);
+      if(i===0&&k==="speed") setSI("speed",s.speed);
+      refreshEnv();
+    });
+    d.querySelector("[data-act=del]").onclick=()=>{
+      if(S.sources.length<=1){ alert("Keep at least one airflow source."); return; }
+      S.sources.splice(i,1); renderSources(); refreshEnv(); };
+    host.appendChild(d);
+  });
+}
+
+/* ---------- mesh loading ---------- */
+function adoptMesh(handle,name){
+  if(handle<0) throw new Error(S.core.lastError()||"core rejected the mesh");
+  if(S.handle>=0&&S.handle!==handle) S.core.meshFree(S.handle);
+  S.handle=handle; S.meshName=name;
+  S.mesh=S.core.meshData(handle); S.stats=S.core.meshStats(handle);
+  S.cpTri=null; S.field=null; S.forceVec=null;
+  const st=S.stats, size=[st[3]-st[0],st[4]-st[1],st[5]-st[2]];
+  S.cam.target=[st[8],st[9],st[10]];
+  S.cam.dist=Math.max(...size,0.1)*2.4;
+  $("meshInfo").textContent=
+    `${name}\n${S.mesh.vc.toLocaleString()} vertices · ${S.mesh.tc.toLocaleString()} triangles\n`+
+    `size ${size.map(x=>fmtU("length",x)).join(" × ")}\n`+
+    `surface area ${fmtU("area",st[6])}`+(st[7]?`, volume ${Pure.fmt(st[7])} m³`:", volume n/a (open mesh)")+`\n`+
+    `components ${st[11]}, degenerate ${st[12]}, non-manifold edges ${st[13]}, boundary edges ${st[14]}\n`+
+    (st[15]?"Watertight ✓":"⚠ Not watertight — panel/LBM forces may be unreliable.");
+  uploadMesh(); refreshEnv(); updateLegend();
+}
+async function loadSample(){
+  if(!S.core) return;
+  try{ const kind=$("sampleKind").value, scale=si("sampleScale");
+    const h=S.core.meshSample(kind,scale);
+    S.sample={kind,scale}; S.meshBytes=null; S.meshFormat=null;
+    adoptMesh(h,"Sample: "+kind);
+  }catch(e){ $("meshInfo").textContent="Sample failed: "+e.message; }
+}
+async function loadMeshFile(file){
+  if(!S.core){ alert("Simulation core not loaded — cannot import."); return; }
+  const ext=(file.name.split(".").pop()||"").toLowerCase();
+  if(!["stl","obj","ply","3mf"].includes(ext)){ alert("Unsupported format: ."+ext+" (use STL/OBJ/PLY/3MF)"); return; }
+  try{ const bytes=new Uint8Array(await file.arrayBuffer());
+    const h=S.core.meshLoad(ext,bytes);
+    S.meshBytes=bytes; S.meshFormat=ext; S.sample=null;
+    adoptMesh(h,file.name+" (units assumed metres)");
+  }catch(e){ $("meshInfo").textContent="Import failed: "+e.message; }
+}
+</script>
+<script>
+"use strict";
+/* ---------- WebGL2 renderer (raw, no dependencies) ---------- */
+const glc=$("gl"), gl=glc.getContext("webgl2",{antialias:true});
+let glProg=null, meshVAO=null, meshCount=0, lineVAO=null, lineCount=0;
+const VS=`#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNorm; layout(location=2) in vec3 aCol;
+uniform mat4 uMVP; uniform mat4 uModel; out vec3 vN; out vec3 vC; out vec3 vW;
+void main(){ vec4 w=uModel*vec4(aPos,1.0); vW=w.xyz; vN=mat3(uModel)*aNorm; vC=aCol;
+  gl_Position=uMVP*vec4(aPos,1.0); }`;
+const FS=`#version 300 es
+precision highp float; in vec3 vN; in vec3 vC; in vec3 vW; out vec4 o;
+uniform vec3 uCam; uniform float uFlat;
+void main(){ vec3 n=normalize(vN); if(!gl_FrontFacing) n=-n;
+  vec3 L=normalize(vec3(0.4,0.5,0.8)); vec3 V=normalize(uCam-vW);
+  float dif=max(dot(n,L),0.0); float spec=pow(max(dot(reflect(-L,n),V),0.0),40.0)*0.25;
+  vec3 col=vC*(uFlat>0.5?1.0:(0.38+0.72*dif))+spec;
+  o=vec4(col,1.0); }`;
+function makeProg(){
+  const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s;};
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,VS)); gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS));
+  gl.linkProgram(p); return p;
+}
+function mat4Mul(a,b){ const o=new Float32Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;} return o; }
+function mat4Persp(fov,asp,n,f){ const t=1/Math.tan(fov/2),o=new Float32Array(16);
+  o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f); return o; }
+function mat4Look(eye,ctr,up){
+  const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+  const norm=v=>{const m=Math.hypot(...v)||1;return v.map(x=>x/m);};
+  const z=norm(sub(eye,ctr)), x=norm([up[1]*z[2]-up[2]*z[1],up[2]*z[0]-up[0]*z[2],up[0]*z[1]-up[1]*z[0]]);
+  const y=[z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]];
+  const o=new Float32Array(16);
+  o[0]=x[0];o[4]=x[1];o[8]=x[2]; o[1]=y[0];o[5]=y[1];o[9]=y[2];
+  o[2]=z[0];o[6]=z[1];o[10]=z[2];
+  o[12]=-(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]);
+  o[13]=-(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]);
+  o[14]=-(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]); o[15]=1; return o; }
+const IDENT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+
+function vertexColors(){
+  const vc=S.mesh.vc, cols=new Float32Array(vc*3), mode=$("colorMode").value;
+  if(!S.cpTri||mode==="none"){ for(let i=0;i<vc;i++){cols[i*3]=0.55;cols[i*3+1]=0.62;cols[i*3+2]=0.70;}
+    return {cols,min:0,max:0,label:"plain shading"}; }
+  const e=env(), q=0.5*e.rho*e.V*e.V;
+  let tri=new Float64Array(S.cpTri.length), label="";
+  if(mode==="cp"){ tri.set(S.cpTri); label="Cp — "+S.cpLabel; }
+  else if(mode==="pressure"){ for(let i=0;i<tri.length;i++) tri[i]=e.pInf+S.cpTri[i]*q;
+    label="surface pressure ("+uLabel("pressure")+") — "+S.cpLabel; }
+  else { for(let i=0;i<tri.length;i++) tri[i]=e.V*Math.sqrt(Math.max(0,1-S.cpTri[i]));
+    label="surface speed ("+uLabel("speed")+", Bernoulli from Cp) — "+S.cpLabel; }
+  const vals=Pure.triToVertex(tri,S.mesh.indices,vc);
+  let mn=Infinity,mx=-Infinity;
+  for(const v of vals){ if(v<mn)mn=v; if(v>mx)mx=v; }
+  if(mode==="cp"){ const m=Math.max(Math.abs(mn),Math.abs(mx),0.1); mn=-m; mx=m; }
+  if(mx-mn<1e-12) mx=mn+1;
+  for(let i=0;i<vc;i++){ const c=Pure.colormap((vals[i]-mn)/(mx-mn));
+    cols[i*3]=c[0];cols[i*3+1]=c[1];cols[i*3+2]=c[2]; }
+  const disp=v=>mode==="pressure"?conv("pressure",v):mode==="velocity"?conv("speed",v):v;
+  return {cols,min:disp(mn),max:disp(mx),label};
+}
+function uploadMesh(){
+  if(!gl||!S.mesh) return;
+  if(!glProg) glProg=makeProg();
+  const {positions,indices,vc,tc}=S.mesh;
+  const norms=new Float32Array(vc*3);
+  for(let t=0;t<tc;t++){
+    const [a,b,c]=[indices[t*3],indices[t*3+1],indices[t*3+2]];
+    const pa=positions.subarray(a*3,a*3+3),pb=positions.subarray(b*3,b*3+3),pc=positions.subarray(c*3,c*3+3);
+    const u=[pb[0]-pa[0],pb[1]-pa[1],pb[2]-pa[2]],v=[pc[0]-pa[0],pc[1]-pa[1],pc[2]-pa[2]];
+    const n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+    for(const idx of [a,b,c]){norms[idx*3]+=n[0];norms[idx*3+1]+=n[1];norms[idx*3+2]+=n[2];}
+  }
+  for(let i=0;i<vc;i++){const m=Math.hypot(norms[i*3],norms[i*3+1],norms[i*3+2])||1;
+    norms[i*3]/=m;norms[i*3+1]/=m;norms[i*3+2]/=m;}
+  const {cols}=vertexColors();
+  if(meshVAO) gl.deleteVertexArray(meshVAO);
+  meshVAO=gl.createVertexArray(); gl.bindVertexArray(meshVAO);
+  const buf=(loc,data)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,3,gl.FLOAT,false,0,0);};
+  buf(0,positions); buf(1,norms); buf(2,cols);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
+  meshCount=indices.length;
+  buildLines(); updateLegend(); draw();
+}
+function arrow(pts,from,dir,len,col){
+  const m=Math.hypot(...dir)||1, d=dir.map(x=>x/m);
+  const tip=from.map((x,i)=>x+d[i]*len);
+  pts.push(...from,...col,...tip,...col);
+  const side=Math.abs(d[2])<0.9?[0,0,1]:[0,1,0];
+  let p1=[d[1]*side[2]-d[2]*side[1],d[2]*side[0]-d[0]*side[2],d[0]*side[1]-d[1]*side[0]];
+  const pm=Math.hypot(...p1)||1; p1=p1.map(x=>x/pm);
+  const p2=[d[1]*p1[2]-d[2]*p1[1],d[2]*p1[0]-d[0]*p1[2],d[0]*p1[1]-d[1]*p1[0]];
+  for(const p of [p1,p2,p1.map(x=>-x),p2.map(x=>-x)]){
+    const base=tip.map((x,i)=>x-d[i]*len*0.18+p[i]*len*0.07);
+    pts.push(...tip,...col,...base,...col);
+  }
+}
+function buildLines(){
+  if(!gl) return;
+  const pts=[], st=S.stats;
+  const c=st?[st[8],st[9],st[10]]:[0,0,0];
+  const size=st?Math.max(st[3]-st[0],st[4]-st[1],st[5]-st[2],0.1):2;
+  // axes
+  arrow(pts,c,[1,0,0],size*0.75,[0.94,0.33,0.31]);
+  arrow(pts,c,[0,1,0],size*0.75,[0.40,0.73,0.42]);
+  arrow(pts,c,[0,0,1],size*0.75,[0.26,0.65,0.96]);
+  // wind arrow upstream of model
+  const w=S.windVec, wm=Math.hypot(...w)||1, wd=w.map(x=>x/wm);
+  const start=c.map((x,i)=>x-wd[i]*size*1.1+[0,size*0.55,0][i]);
+  arrow(pts,start,wd,size*0.8,[1,0.72,0.30]);
+  // local sources
+  for(const s of S.sources) if(s.kind==="local")
+    arrow(pts,s.center,s.dir,size*0.5,[0.30,0.95,0.95]);
+  // force vectors
+  if(S.forceVec&&$("showForces").checked){
+    const f=S.forceVec, ld=Pure.liftDrag(f,S.windVec);
+    const scale=size*0.9/Math.max(Math.hypot(...f),1e-9);
+    arrow(pts,c,ld.liftDir,Math.abs(ld.lift)*scale*(ld.lift<0?-1:1),[0.45,1,0.45]);
+    arrow(pts,c,ld.dragDir,Math.abs(ld.drag)*scale*(ld.drag<0?-1:1),[1,0.35,0.35]);
+    arrow(pts,c,f,Math.hypot(...f)*scale,[1,1,1]);
+  }
+  // streamlines from LBM field
+  if(S.field&&S.fieldMeta&&$("showStream").checked){
+    const {nx,ny,nz,dom,centroid}=S.fieldMeta, e=env();
+    const wd2=e.wind.map(x=>x/(Math.hypot(...e.wind)||1));
+    const up=Math.abs(wd2[1])<0.9?[0,1,0]:[0,0,1];
+    let side=[wd2[1]*up[2]-wd2[2]*up[1],wd2[2]*up[0]-wd2[0]*up[2],wd2[0]*up[1]-wd2[1]*up[0]];
+    const sm=Math.hypot(...side)||1; side=side.map(x=>x/sm);
+    const vert=[side[1]*wd2[2]-side[2]*wd2[1],side[2]*wd2[0]-side[0]*wd2[2],side[0]*wd2[1]-side[1]*wd2[0]];
+    const ds=Math.min(...dom)/90;
+    for(let i=-2;i<=2;i++)for(let j=-2;j<=2;j++){
+      const seed=centroid.map((x,k)=>x-wd2[k]*dom[0]*0.42+side[k]*i*dom[1]*0.09+vert[k]*j*dom[2]*0.09);
+      const line=Pure.streamline(S.field,nx,ny,nz,dom,centroid,seed,ds,220);
+      for(let k=1;k<line.length;k++)
+        pts.push(...line[k-1],0.35,0.85,1,...line[k],0.35,0.85,1);
+    }
+  }
+  const data=new Float32Array(pts);
+  if(lineVAO) gl.deleteVertexArray(lineVAO);
+  lineVAO=gl.createVertexArray(); gl.bindVertexArray(lineVAO);
+  const interleaved=data; // pos3 col3 interleaved already via pushes of 6
+  const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,interleaved,gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+  lineCount=data.length/6;
+}
+let lineProg=null;
+function makeLineProg(){
+  const VS2=`#version 300 es
+  layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol;
+  uniform mat4 uMVP; out vec3 vC;
+  void main(){vC=aCol;gl_Position=uMVP*vec4(aPos,1.0);}`;
+  const FS2=`#version 300 es
+  precision highp float; in vec3 vC; out vec4 o; void main(){o=vec4(vC,1.0);}`;
+  const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);return s;};
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,VS2));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS2));
+  gl.linkProgram(p); return p;
+}
+function draw(){
+  if(!gl){ return; }
+  const dpr=Math.min(devicePixelRatio||1,2);
+  const W=glc.clientWidth,H=glc.clientHeight;
+  if(glc.width!==W*dpr||glc.height!==H*dpr){glc.width=W*dpr;glc.height=H*dpr;}
+  gl.viewport(0,0,glc.width,glc.height);
+  gl.clearColor(0.024,0.039,0.055,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  const {az,el,dist,target}=S.cam;
+  const eye=[target[0]+dist*Math.cos(el)*Math.cos(az),
+             target[1]+dist*Math.sin(el),
+             target[2]+dist*Math.cos(el)*Math.sin(az)];
+  const mvp=mat4Mul(mat4Persp(0.8,W/Math.max(H,1),dist/100,dist*30),
+                    mat4Look(eye,target,[0,1,0]));
+  if(meshVAO){
+    if(!glProg) glProg=makeProg();
+    gl.useProgram(glProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(glProg,"uMVP"),false,mvp);
+    gl.uniformMatrix4fv(gl.getUniformLocation(glProg,"uModel"),false,IDENT);
+    gl.uniform3fv(gl.getUniformLocation(glProg,"uCam"),eye);
+    gl.uniform1f(gl.getUniformLocation(glProg,"uFlat"),0);
+    gl.bindVertexArray(meshVAO);
+    gl.drawElements(gl.TRIANGLES,meshCount,gl.UNSIGNED_INT,0);
+    if($("showWire").checked){
+      gl.uniform1f(gl.getUniformLocation(glProg,"uFlat"),1);
+      gl.polygonOffset(1,1); // (lines drawn from same index buffer, approximate)
+      gl.drawElements(gl.LINES,meshCount,gl.UNSIGNED_INT,0);
+    }
+  }
+  if(lineVAO){
+    if(!lineProg) lineProg=makeLineProg();
+    gl.useProgram(lineProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(lineProg,"uMVP"),false,mvp);
+    gl.bindVertexArray(lineVAO);
+    gl.lineWidth(2);
+    gl.drawArrays(gl.LINES,0,lineCount);
+  }
+}
+function updateLegend(){
+  const bar=$("legendBar"), ctx=bar.getContext("2d");
+  for(let x=0;x<bar.width;x++){ const c=Pure.colormap(x/bar.width);
+    ctx.fillStyle=`rgb(${c.map(v=>Math.round(v*255)).join(",")})`; ctx.fillRect(x,0,1,bar.height); }
+  if(S.mesh){ const vc=vertexColors();
+    $("legendMin").textContent=Pure.fmt(vc.min); $("legendMax").textContent=Pure.fmt(vc.max);
+    $("legendLabel").textContent=vc.label;
+  } else $("legendLabel").textContent="no field yet";
+}
+/* camera input: orbit / pan / zoom, mouse + touch */
+(function(){
+  const ptrs=new Map(); let lastPinch=0;
+  glc.addEventListener("pointerdown",e=>{glc.setPointerCapture(e.pointerId);
+    ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY,btn:e.button,shift:e.shiftKey});});
+  glc.addEventListener("pointermove",e=>{
+    if(!ptrs.has(e.pointerId)) return;
+    const prev=ptrs.get(e.pointerId);
+    const dx=e.clientX-prev.x, dy=e.clientY-prev.y;
+    ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY,btn:prev.btn,shift:prev.shift});
+    if(ptrs.size===2){
+      const [a,b]=[...ptrs.values()];
+      const d=Math.hypot(a.x-b.x,a.y-b.y);
+      if(lastPinch) S.cam.dist=Pure.clamp(S.cam.dist*lastPinch/d,0.05,1e4);
+      lastPinch=d;
+      pan(dx/2,dy/2);
+    } else if(prev.btn===2||prev.btn===1||prev.shift) pan(dx,dy);
+    else { S.cam.az-=dx*0.008; S.cam.el=Pure.clamp(S.cam.el+dy*0.008,-1.5,1.5); }
+    draw();
+  });
+  const up=e=>{ptrs.delete(e.pointerId); if(ptrs.size<2)lastPinch=0;};
+  glc.addEventListener("pointerup",up); glc.addEventListener("pointercancel",up);
+  glc.addEventListener("contextmenu",e=>e.preventDefault());
+  glc.addEventListener("wheel",e=>{e.preventDefault();
+    S.cam.dist=Pure.clamp(S.cam.dist*Math.exp(e.deltaY*0.0012),0.05,1e4); draw();},{passive:false});
+  function pan(dx,dy){
+    const {az,el,dist}=S.cam, s=dist*0.0016;
+    const f=[-Math.cos(el)*Math.cos(az),-Math.sin(el),-Math.cos(el)*Math.sin(az)];
+    let right=[f[1]*0-f[2]*1,f[2]*0-f[0]*0,f[0]*1-f[1]*0]; // f x up
+    const rm=Math.hypot(...right)||1; right=right.map(x=>x/rm);
+    const upv=[right[1]*f[2]-right[2]*f[1],right[2]*f[0]-right[0]*f[2],right[0]*f[1]-right[1]*f[0]];
+    for(let k=0;k<3;k++) S.cam.target[k]+=(-dx*right[k]+dy*upv[k])*s;
+  }
+  glc.addEventListener("dragover",e=>{e.preventDefault();glc.classList.add("drag");});
+  glc.addEventListener("dragleave",()=>glc.classList.remove("drag"));
+  glc.addEventListener("drop",e=>{e.preventDefault();glc.classList.remove("drag");
+    const f=e.dataTransfer.files[0]; if(f) loadMeshFile(f);});
+  addEventListener("resize",draw);
+})();
+</script>
+<script>
+"use strict";
+/* ---------- results + solvers ---------- */
+function addResult(title,tags,rows,note){
+  const host=$("results");
+  if(S.results.length===0) host.innerHTML="";
+  const rec={title,tags,rows,note:note||"",time:new Date().toISOString()};
+  S.results.push(rec);
+  const d=document.createElement("div"); d.className="result";
+  d.innerHTML=`<h3>${esc(title)}</h3>`+
+    tags.map(t=>`<span class="tag">${esc(t)}</span>`).join("")+
+    `<table>${rows.map(r=>`<tr><td>${esc(r[0])}</td><td class="v">${esc(r[1])}</td></tr>`).join("")}</table>`+
+    (note?`<p class="small">${esc(note)}</p>`:"");
+  host.prepend(d);
+  return rec;
+}
+function needMesh(){ if(S.handle<0){ alert("Load a model or sample first."); return false; } return true; }
+function forceRows(force,moment,e){
+  const ld=Pure.liftDrag(force,e.wind), q=0.5*e.rho*e.V*e.V;
+  const rows=[["Lift",fmtU("force",ld.lift)],["Drag",fmtU("force",ld.drag)],
+    ["Side force",fmtU("force",ld.side)],
+    ["Force vector (x,y,z)",force.map(x=>Pure.fmt(conv("force",x))).join(", ")+" "+uLabel("force")]];
+  if(q>0&&e.refArea>0) rows.push(["Cl",Pure.fmt(ld.lift/(q*e.refArea))],
+    ["Cd",Pure.fmt(ld.drag/(q*e.refArea))],
+    ["L/D",ld.drag!==0?Pure.fmt(ld.lift/ld.drag):"—"]);
+  if(moment) rows.push(["Moment about centroid (x,y,z)",
+    moment.map(x=>Pure.fmt(x)).join(", ")+" N·m"]);
+  return {rows,ld};
+}
+function solveBasic(){
+  const e=env();
+  // cd/cl unknown at L1: pass 0 and report only q/Re/Mach honestly
+  const out=S.core.basic(e.rho,e.V,e.mu,e.sound,e.refArea,e.refLen,0,0);
+  addResult("Fundamentals",["Level 1","ISA atmosphere","global source only"],[
+    ["Dynamic pressure q",fmtP(out[0])],["Reynolds (L_ref)",Pure.fmt(out[1])],
+    ["Mach",Pure.fmt(out[2])],["Airspeed",fmtU("speed",e.V)],
+    ["Density",Pure.fmt(e.rho)+" kg/m³"],["S_ref",fmtU("area",e.refArea)],
+    ["L_ref",fmtU("length",e.refLen)]],
+    "Lift/drag need a Level 2/3 solver — Level 1 alone cannot produce them.");
+}
+function solvePanel(){
+  if(!needMesh()) return;
+  const e=env();
+  const r=S.core.panel(S.handle,e.wind,e.rho,e.refArea,S.mesh.tc);
+  if(r.rc!==0){ addResult("Panel method failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  S.cpTri=r.cp; S.cpLabel="panel method"; S.forceVec=r.force;
+  const {rows}=forceRows(r.force,r.moment,e);
+  rows.push(["Panels used",Pure.fmt(r.diag[0],6)],["Cl (core)",Pure.fmt(r.diag[1])],
+    ["Cd pressure (core)",Pure.fmt(r.diag[2])],["Solver residual",Pure.fmt(r.diag[3])]);
+  addResult("3D panel method — "+S.meshName,
+    ["Level 2","incompressible potential flow","inviscid: no skin friction/separation",
+     "no wake / no Kutta condition: wing lift ≈ 0 by construction — use VLM for lift",
+     "global source only","α="+num("aoa")+"°"],rows,
+    "⚠ No wake/Kutta condition: panel Cl on a wing is ~0 (or slightly negative) by construction, "+
+    "not a lift prediction — use VLM for wing lift. Cp distribution and bluff-body pressures are the "+
+    "panel method's valid output. Pressure drag only; expect it to understate total drag vs LBM/drag-buildup.");
+  uploadMesh(); buildLines(); draw();
+}
+function vlmParams(){ return {span:si("vlmSpan"),root:si("vlmRoot"),tip:si("vlmTip"),
+  sweep:num("vlmSweep"),dih:num("vlmDihedral"),cd0:num("vlmCd0")}; }
+function solveVlm(){
+  const e=env(), p=vlmParams();
+  const r=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,num("aoa"),e.V,e.rho,p.cd0,24,6);
+  if(r.rc!==0){ addResult("VLM failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  const o=r.out, names=["Cl","Cdi (induced)","Cd total (est., incl. profile Cd₀)","Lift","Drag",
+    "Span efficiency e","Root bending proxy","Downwash at wing (°)","Clα (per rad)","Aspect ratio"];
+  const rows=names.map((n,i)=>[n,(i===3||i===4)?fmtU("force",o[i]):Pure.fmt(o[i])]);
+  rows.push(["Spanwise cl (root→tip)",r.spanwiseCl.filter((_,i)=>i%3===0).map(x=>Pure.fmt(x,3)).join(", ")]);
+  addResult("Vortex-lattice wing",["Level 2","VLM","linear, attached flow","α="+num("aoa")+"°"],rows,
+    "Parametric wing from the VLM inputs, not the imported mesh.");
+}
+function solveLL(){
+  const p=vlmParams();
+  const sec=S.core.section($("naca").value.trim()||"0012",0,1e6);
+  const cla=sec.rc===0?sec.out[4]:2*Math.PI;
+  const r=S.core.liftingLine(p.span,p.root,p.tip,num("aoa"),cla);
+  if(r.rc!==0){ addResult("Lifting-line failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  const names=["Cl","Cdi","Span efficiency e","Clα (per rad)","Induced angle αi (°)","Aspect ratio"];
+  addResult("Prandtl lifting-line",["Level 2","section Clα from NACA "+$("naca").value],
+    names.map((n,i)=>[n,Pure.fmt(r.out[i])]),"High-aspect-ratio, unswept assumption.");
+}
+function solveSection(){
+  const e=env();
+  let re=num("sectionRe");
+  if(!(re>0)) re=e.rho*e.V*si("vlmRoot")/Math.max(e.mu,1e-12);
+  const r=S.core.section($("naca").value.trim(),num("aoa"),re);
+  if(r.rc!==0){ addResult("Section analysis failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  const names=["cl","cd (est.)","cm (c/4)","Zero-lift α (°)","clα (per rad)","Transition x/c",
+    "θ_TE/c","H_TE","Separation x/c (−1 = none)","Stall α est. (°)"];
+  addResult("Airfoil section NACA "+$("naca").value,
+    ["Level 2","thin-airfoil + integral boundary layer","Re="+Pure.fmt(re),"α="+num("aoa")+"°"],
+    names.map((n,i)=>[n,Pure.fmt(r.out[i])]),
+    "2D section values; a finite wing will show lower Clα (see VLM/lifting-line).");
+}
+function solveDrag(){
+  const e=env(), p=vlmParams();
+  const q=0.5*e.rho*e.V*e.V;
+  const re=e.rho*e.V*e.refLen/Math.max(e.mu,1e-12);
+  const wet=S.stats?S.stats[6]:2*p.span*(p.root+p.tip)/2;
+  const vlm=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,num("aoa"),e.V,e.rho,p.cd0,16,4);
+  const cl=vlm.rc===0?vlm.out[0]:0, ar=vlm.rc===0?vlm.out[9]:0, eff=vlm.rc===0?vlm.out[5]:0.8;
+  const r=S.core.dragBuildup(re,wet,e.refArea,1.2,cl,ar,eff,q);
+  if(r.rc!==0){ addResult("Drag buildup failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
+  const names=["Cf (skin friction)","Parasite Cd","Pressure Cd (est.)","Induced Cd","Total Cd","Friction drag"];
+  addResult("Drag buildup",["Level 2","flat-plate Cf + form factor 1.2","Cl/AR/e from VLM"],
+    names.map((n,i)=>[n,i===5?fmtU("force",r.out[i]):Pure.fmt(r.out[i])])
+      .concat([["Wetted area",fmtU("area",wet)],["Re (L_ref)",Pure.fmt(re)]]),
+    "Component-buildup estimate, not a flow solution.");
+}
+/* LBM in a Web Worker (separate core instance; mesh recreated there) */
+const WORKER_SRC=`
+let core=null, wrap=null;
+onmessage=async ev=>{
+  const m=ev.data;
+  try{
+    if(m.type==="init"){
+      importScripts(m.coreJsUrl);
+      const M=await createAeroCore({locateFile:f=>m.baseUrl+f});
+      // wrapCore is injected below by the page (same source, no duplication drift)
+      core=wrapCore(M);
+      postMessage({type:"ready",version:core.version()});
+    } else if(m.type==="run"){
+      let h;
+      if(m.sample) h=core.meshSample(m.sample.kind,m.sample.scale);
+      else h=core.meshLoad(m.format,new Uint8Array(m.bytes));
+      if(h<0) throw new Error(core.lastError()||"worker mesh load failed");
+      const tc=core.meshData(h).tc;
+      let lastPost=0;
+      const r=core.lbm(h,{nx:m.nx,ny:m.ny,nz:m.nz,dom:m.dom,rho:m.rho,mu:m.mu,
+        refArea:m.refArea,steps:m.steps,tc,sources:new Float64Array(m.sources),
+        onProgress:(frac,res)=>{ const now=Date.now();
+          if(now-lastPost>150||frac>=1){lastPost=now;
+            postMessage({type:"progress",frac,res});} return false; }});
+      core.meshFree(h);
+      postMessage({type:"done",rc:r.rc,force:r.force,moment:r.moment,diag:r.diag,
+        field:r.field.buffer,cp:r.cp.buffer},[r.field.buffer,r.cp.buffer]);
+    }
+  }catch(err){ postMessage({type:"error",message:String(err&&err.message||err)}); }
+};`;
+function lbmSourcesArray(e){
+  const arr=[];
+  for(const s of S.sources){
+    if(s.kind==="global"){
+      const m=Math.hypot(...e.wind)||1;
+      arr.push(0,0,0,e.wind[0]/m,e.wind[1]/m,e.wind[2]/m,e.V,0);
+    } else {
+      const m=Math.hypot(...s.dir)||1;
+      arr.push(s.center[0],s.center[1],s.center[2],
+        s.dir[0]/m,s.dir[1]/m,s.dir[2]/m,s.speed,Math.max(s.radius,0.01));
+    }
+  }
+  return arr;
+}
+function solveLbm(){
+  if(!needMesh()) return;
+  const e=env(), [nx,ny,nz]=$("lbmPreset").value.split(",").map(Number);
+  const steps=Math.max(1,Math.round(num("lbmSteps")));
+  const st=S.stats, size=[st[3]-st[0],st[4]-st[1],st[5]-st[2]];
+  const k=Math.max(1.5,num("lbmDomain"));
+  const dom=[Math.max(size[0]*k,size[2]*1.2),Math.max(size[1]*k,size[2]*0.8),
+             Math.max(size[2]*1.6,size[0]*k)];
+  const payload={type:"run",nx,ny,nz,dom,rho:e.rho,mu:e.mu,refArea:e.refArea,steps,
+    sources:lbmSourcesArray(e),
+    sample:S.sample, format:S.meshFormat,
+    bytes:S.meshBytes?S.meshBytes.buffer.slice(0):null};
+  const prog=$("lbmProgress"), status=$("lbmStatus");
+  prog.hidden=false; prog.value=0; $("lbmCancel").disabled=false;
+  status.textContent=`LBM ${nx}×${ny}×${nz}, ${steps} steps — starting worker…`;
+  const finish=(r,via)=>{
+    prog.hidden=true; $("lbmCancel").disabled=true;
+    if(r.rc!==0){ status.textContent="LBM failed: "+(S.core.lastError()||("code "+r.rc)); return; }
+    S.cpTri=new Float64Array(r.cp); S.cpLabel="LBM D3Q19";
+    S.field=new Float32Array(r.field);
+    S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]]};
+    S.forceVec=r.force;
+    const {rows}=forceRows(r.force,r.moment,e), d=r.diag;
+    rows.push(["Steps done",Pure.fmt(d[0],6)],["Residual",Pure.fmt(d[1])],
+      ["Cd (core)",Pure.fmt(d[2])],["Cl (core)",Pure.fmt(d[3])],
+      ["Max velocity",fmtU("speed",d[4])],["Diverged",d[5]?"YES — results invalid":"no"],
+      ["Solid cells",Pure.fmt(d[6],7)],["Mean density",Pure.fmt(d[7])],
+      ["Grid",`${nx}×${ny}×${nz}`],["Domain",dom.map(x=>fmtU("length",x)).join(" × ")],
+      ["Sources",S.sources.map(s=>s.name+" ("+s.kind+")").join(", ")]);
+    addResult("LBM CFD — "+S.meshName,
+      ["Level 3","D3Q19 lattice-Boltzmann","weakly compressible NS","all sources interact",
+       "α="+num("aoa")+"°",via],rows,
+      d[5]?"⚠ Solver reported divergence — do not trust these numbers.":
+      "Grid resolution limits accuracy; refine the grid and check convergence before quoting forces.");
+    status.textContent="LBM done.";
+    uploadMesh(); buildLines(); draw();
+  };
+  try{
+    if(S.lbmWorker) S.lbmWorker.terminate();
+    const src="const wrapCore="+wrapCore.toString()+";\n"+WORKER_SRC;
+    const w=new Worker(URL.createObjectURL(new Blob([src],{type:"text/javascript"})));
+    S.lbmWorker=w;
+    const base=new URL(".",location.href).href;
+    w.onmessage=ev=>{
+      const m=ev.data;
+      if(m.type==="ready"){ status.textContent="Worker core "+m.version+" — running…";
+        w.postMessage(payload,payload.bytes?[payload.bytes]:[]); }
+      else if(m.type==="progress"){ prog.value=m.frac;
+        status.textContent=`LBM ${(m.frac*100).toFixed(0)}% · residual ${Pure.fmt(m.res)}`; }
+      else if(m.type==="done"){ finish(m,"Web Worker"); w.terminate(); S.lbmWorker=null; }
+      else if(m.type==="error"){ prog.hidden=true; $("lbmCancel").disabled=true;
+        status.textContent="Worker failed ("+m.message+"). Running on main thread instead — page will pause…";
+        setTimeout(()=>runLbmMain(payload,finish),50); }
+    };
+    w.onerror=err=>{ prog.hidden=true;
+      status.textContent="Worker unavailable ("+(err.message||"error")+"). Running on main thread — page will pause…";
+      setTimeout(()=>runLbmMain(payload,finish),50); };
+    w.postMessage({type:"init",coreJsUrl:base+"aerocore.js",baseUrl:base});
+  }catch(err){
+    status.textContent="Worker unavailable ("+err.message+"). Running on main thread — page will pause…";
+    setTimeout(()=>runLbmMain(payload,finish),50);
+  }
+}
+function runLbmMain(p,finish){
+  const e=env();
+  const r=S.core.lbm(S.handle,{nx:p.nx,ny:p.ny,nz:p.nz,dom:p.dom,rho:p.rho,mu:p.mu,
+    refArea:p.refArea,steps:p.steps,tc:S.mesh.tc,sources:new Float64Array(p.sources),
+    onProgress:frac=>{ $("lbmProgress").value=frac; return false; }});
+  finish({rc:r.rc,force:r.force,moment:r.moment,diag:r.diag,
+          field:r.field.buffer,cp:r.cp.buffer},"main thread (worker unavailable)");
+}
+</script>
+<script>
+"use strict";
+/* ---------- sweep chart (own canvas plotting) ---------- */
+function runSweep(){
+  const e=env(), p=vlmParams();
+  const a0=num("sweepMin"), a1=num("sweepMax"), n=Math.max(2,Math.min(101,Math.round(num("sweepN"))));
+  S.sweep=[];
+  for(let i=0;i<n;i++){
+    const a=a0+(a1-a0)*i/(n-1);
+    const r=S.core.vlm(p.span,p.root,p.tip,p.sweep,p.dih,a,e.V,e.rho,p.cd0,24,6);
+    if(r.rc===0) S.sweep.push({alpha:a,cl:r.out[0],cdi:r.out[1],cd:r.out[2],
+      lift:r.out[3],drag:r.out[4],e:r.out[5]});
+  }
+  drawSweep();
+  if(S.sweep.length){
+    const best=S.sweep.reduce((b,s)=>s.cd>0&&s.cl/s.cd>(b?b.cl/b.cd:-1e9)?s:b,null);
+    $("sweepInfo").textContent=
+      `VLM sweep, ${S.sweep.length} points. Best L/D ≈ ${Pure.fmt(best.cl/best.cd)} at α=${Pure.fmt(best.alpha)}° `+
+      `(Cl=${Pure.fmt(best.cl)}, Cd=${Pure.fmt(best.cd)}). Linear method — no stall model.`;
+  }
+}
+function drawSweep(){
+  const cv=$("sweepCanvas"), ctx=cv.getContext("2d");
+  const W=cv.width,H=cv.height,pad={l:70,r:70,t:26,b:46};
+  ctx.clearRect(0,0,W,H); ctx.font="15px system-ui"; ctx.lineWidth=1.5;
+  if(!S.sweep.length){ ctx.fillStyle="#b8c6d4"; ctx.fillText("No sweep data yet.",pad.l,H/2); return; }
+  const xs=S.sweep.map(s=>s.alpha);
+  const range=a=>{let mn=Math.min(...a),mx=Math.max(...a); if(mx-mn<1e-9){mx+=1;mn-=1;}
+    const m=(mx-mn)*0.08; return [mn-m,mx+m];};
+  const [x0,x1]=range(xs), [cl0,cl1]=range(S.sweep.map(s=>s.cl)), [cd0,cd1]=range(S.sweep.map(s=>s.cd));
+  const X=v=>pad.l+(v-x0)/(x1-x0)*(W-pad.l-pad.r);
+  const Ycl=v=>H-pad.b-(v-cl0)/(cl1-cl0)*(H-pad.t-pad.b);
+  const Ycd=v=>H-pad.b-(v-cd0)/(cd1-cd0)*(H-pad.t-pad.b);
+  ctx.strokeStyle="#33465c"; ctx.fillStyle="#b8c6d4";
+  for(let i=0;i<=4;i++){
+    const fx=x0+(x1-x0)*i/4, px=X(fx);
+    ctx.beginPath();ctx.moveTo(px,pad.t);ctx.lineTo(px,H-pad.b);ctx.stroke();
+    ctx.fillText(Pure.fmt(fx,3),px-12,H-pad.b+22);
+    const fy=cl0+(cl1-cl0)*i/4, py=Ycl(fy);
+    ctx.beginPath();ctx.moveTo(pad.l,py);ctx.lineTo(W-pad.r,py);ctx.stroke();
+    ctx.fillStyle="#4fc3f7"; ctx.fillText(Pure.fmt(fy,3),8,py+5);
+    ctx.fillStyle="#ffb74d"; ctx.fillText(Pure.fmt(cd0+(cd1-cd0)*i/4,3),W-pad.r+8,py+5);
+    ctx.fillStyle="#b8c6d4";
+  }
+  ctx.fillText("α (deg)",W/2-24,H-6);
+  ctx.fillStyle="#4fc3f7"; ctx.fillText("Cl",pad.l,18);
+  ctx.fillStyle="#ffb74d"; ctx.fillText("Cd (total est.)",W-pad.r-110,18);
+  const line=(get,Y,col)=>{ctx.strokeStyle=col;ctx.lineWidth=2.5;ctx.beginPath();
+    S.sweep.forEach((s,i)=>{const px=X(s.alpha),py=Y(get(s));
+      i?ctx.lineTo(px,py):ctx.moveTo(px,py);});ctx.stroke();
+    ctx.fillStyle=col;
+    S.sweep.forEach(s=>{ctx.beginPath();ctx.arc(X(s.alpha),Y(get(s)),3,0,7);ctx.fill();});};
+  line(s=>s.cl,Ycl,"#4fc3f7"); line(s=>s.cd,Ycd,"#ffb74d");
+}
+/* ---------- will it fly ---------- */
+function runFly(){
+  const e=env();
+  const inp=[si("flyMass"),si("flyArea"),e.rho,e.V,num("flyCl"),num("flyCd"),num("flyClMax"),
+    si("flyThrust"),si("flyCg"),si("flyMac"),si("flyNp"),num("flyEta")];
+  const o=S.core.fly(inp);
+  const verdicts=["Insufficient information — check inputs.","Insufficient lift at this speed.",
+    "Potentially capable of flight (lift, thrust and stability margins all positive).",
+    "Adequate lift, but insufficient thrust.","Potentially unstable (CG too far aft).",
+    "Additional analysis required."];
+  const rows=[["Verdict",verdicts[Math.round(o[0])]||("code "+o[0])],
+    ["Lift",fmtU("force",o[1])],["Weight",fmtU("force",o[2])],
+    ["Lift / weight",Pure.fmt(o[3])],["Min level speed",fmtU("speed",o[4])],
+    ["Stall speed",fmtU("speed",o[5])],["Drag",fmtU("force",o[6])],
+    ["Thrust required",fmtU("force",o[7])],["Power required",Pure.fmt(o[8]/1000)+" kW"],
+    ["Glide ratio",Pure.fmt(o[9])],["Glide angle",Pure.fmt(o[10])+"°"],
+    ["Sink rate",fmtU("speed",o[11])]];
+  $("flyOut").innerHTML=`<div class="result"><h3>Assessment</h3>
+    <span class="tag">Level 1/2 energy + static stability check</span>
+    <table>${rows.map(r=>`<tr><td>${esc(r[0])}</td><td class="v">${esc(r[1])}</td></tr>`).join("")}</table>
+    <p class="small">A screening check from the Cl/Cd you entered — not a flight clearance.</p></div>`;
+  S.results.push({title:"Will it fly?",tags:["screening check"],rows,note:"",time:new Date().toISOString()});
+}
+/* ---------- CSV / project ---------- */
+function download(name,text,type){
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([text],{type:type||"text/plain"}));
+  a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+}
+function exportCsv(){
+  const rows=[["section","item","value","tags/notes"]];
+  for(const r of S.results){ for(const [k,v] of r.rows) rows.push([r.title,k,v,r.tags.join("; ")]);
+    if(r.note) rows.push([r.title,"note",r.note,""]); }
+  if(S.sweep.length){ rows.push(["AoA sweep (VLM)","alpha_deg","Cl","Cd_total_est","Cdi","lift_N","drag_N","e"]);
+    for(const s of S.sweep) rows.push(["AoA sweep (VLM)",s.alpha,s.cl,s.cd,s.cdi,s.lift,s.drag,s.e]); }
+  download("aerolab-results.csv",Pure.toCsv(rows),"text/csv");
+}
+const SETTING_IDS=["altitude","speed","aoa","beta","refArea","refLen","sampleKind","sampleScale",
+  "vlmSpan","vlmRoot","vlmTip","vlmSweep","vlmDihedral","vlmCd0","naca","sectionRe","lbmPreset",
+  "lbmSteps","lbmDomain","colorMode","flyMass","flyArea","flyCl","flyCd","flyClMax","flyThrust",
+  "flyCg","flyMac","flyNp","flyEta","sweepMin","sweepMax","sweepN"];
+function projectJson(){
+  const settings={};
+  for(const id of SETTING_IDS){ const el=$(id);
+    settings[id]=el.dataset.u?si(id):el.value; } // unit fields stored in SI
+  const p={app:"AeroLab",version:1,units:S.units,settings,sources:S.sources,
+           sample:S.sample,meshName:S.meshName,meshFormat:S.meshFormat};
+  if(S.meshBytes&&S.meshBytes.length<6e6){
+    let bin=""; const b=S.meshBytes;
+    for(let i=0;i<b.length;i+=32768) bin+=String.fromCharCode(...b.subarray(i,i+32768));
+    p.meshBase64=btoa(bin);
+  } else if(S.meshBytes) p.meshOmitted="mesh too large to embed; re-import the file";
+  return p;
+}
+async function applyProject(p){
+  if(!p||p.app!=="AeroLab") throw new Error("not an AeroLab project file");
+  if(p.units&&p.units!==S.units){ $("units").value=p.units; setUnits(p.units); }
+  for(const id of SETTING_IDS) if(id in (p.settings||{})){
+    const el=$(id);
+    if(el.dataset.u) setSI(id,parseFloat(p.settings[id])||0); else el.value=p.settings[id];
+  }
+  if(Array.isArray(p.sources)&&p.sources.length){ S.sources=p.sources; renderSources(); }
+  if(p.meshBase64&&p.meshFormat){
+    const bin=atob(p.meshBase64), bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+    S.meshBytes=bytes; S.meshFormat=p.meshFormat; S.sample=null;
+    adoptMesh(S.core.meshLoad(p.meshFormat,bytes),p.meshName||"project mesh");
+  } else if(p.sample){ S.sample=p.sample; $("sampleKind").value=p.sample.kind;
+    setSI("sampleScale",p.sample.scale); await loadSample(); }
+  refreshEnv(); updateLegend(); draw();
+}
+/* ---------- units ---------- */
+function setUnits(u){
+  if(u===S.units) { renderSources(); return; }
+  // convert displayed values of unit-tagged inputs
+  document.querySelectorAll("[data-u]").forEach(el=>{
+    const v=parseFloat(el.value); if(!isFinite(v)) return;
+    const f=Pure.unitFactor[el.dataset.u];
+    el.value=u==="imp"?v/f:v*f;
+  });
+  S.units=u;
+  for(const kind of ["length","speed","area","mass","force"])
+    document.querySelectorAll(".u-"+kind).forEach(el=>el.textContent=uLabel(kind));
+  renderSources(); refreshEnv(); updateLegend();
+  if(S.stats) adoptMeshRefreshInfo();
+}
+function adoptMeshRefreshInfo(){ /* re-render mesh info in new units without reloading */
+  if(S.handle>=0){ const keep=S.cpTri; adoptMesh(S.handle,S.meshName); S.cpTri=keep; uploadMesh(); }
+}
+/* ---------- wiring ---------- */
+function init(){
+  renderSources();
+  $("loadSample").onclick=loadSample;
+  $("fileInput").onchange=e=>{ if(e.target.files[0]) loadMeshFile(e.target.files[0]); };
+  $("addSource").onclick=()=>{
+    S.sources.push({name:"Jet "+S.sources.length,kind:"local",speed:15,
+      dir:[1,0,0],center:[-1,0,0],radius:0.3});
+    renderSources(); buildLines(); draw(); };
+  for(const id of ["altitude","aoa","beta","refArea","refLen"])
+    $(id).addEventListener("input",refreshEnv);
+  $("speed").addEventListener("input",()=>{
+    const g=S.sources.find(s=>s.kind==="global");
+    if(g){ g.speed=si("speed"); renderSources(); } refreshEnv(); });
+  const solvers={basic:solveBasic,panel:solvePanel,vlm:solveVlm,ll:solveLL,
+    section:solveSection,drag:solveDrag,lbm:solveLbm};
+  document.querySelectorAll("[data-solve]").forEach(b=>
+    b.onclick=()=>{ try{ solvers[b.dataset.solve](); }
+      catch(e){ addResult("Solver error",["error"],[["Message",e.message]]); } });
+  $("lbmCancel").onclick=()=>{ if(S.lbmWorker){S.lbmWorker.terminate();S.lbmWorker=null;}
+    $("lbmProgress").hidden=true; $("lbmCancel").disabled=true;
+    $("lbmStatus").textContent="LBM cancelled (worker terminated)."; };
+  $("colorMode").onchange=()=>{ uploadMesh(); };
+  $("showWire").onchange=draw;
+  $("showStream").onchange=()=>{ buildLines(); draw(); };
+  $("showForces").onchange=()=>{ buildLines(); draw(); };
+  $("resetCam").onclick=()=>{ S.cam.az=-0.7; S.cam.el=0.45;
+    if(S.stats){ S.cam.target=[S.stats[8],S.stats[9],S.stats[10]];
+      S.cam.dist=Math.max(S.stats[3]-S.stats[0],S.stats[4]-S.stats[1],S.stats[5]-S.stats[2])*2.4; }
+    draw(); };
+  $("runSweep").onclick=()=>{ try{runSweep();}catch(e){$("sweepInfo").textContent="Sweep failed: "+e.message;} };
+  $("runFly").onclick=()=>{ try{runFly();}catch(e){$("flyOut").textContent="Failed: "+e.message;} };
+  $("exportCsv").onclick=exportCsv;
+  $("clearResults").onclick=()=>{ S.results=[];
+    $("results").innerHTML='<p class="small">Cleared.</p>'; };
+  $("units").onchange=e=>setUnits(e.target.value);
+  $("saveLocal").onclick=()=>{ try{ localStorage.setItem("aerolab-project",
+      JSON.stringify(projectJson())); $("projectInfo").textContent="Saved to browser storage."; }
+    catch(e){ $("projectInfo").textContent="Save failed: "+e.message; } };
+  $("loadLocal").onclick=async()=>{ try{
+      const raw=localStorage.getItem("aerolab-project");
+      if(!raw){ $("projectInfo").textContent="No saved project in this browser."; return; }
+      await applyProject(JSON.parse(raw)); $("projectInfo").textContent="Project loaded."; }
+    catch(e){ $("projectInfo").textContent="Load failed: "+e.message; } };
+  $("saveFile").onclick=()=>download("aerolab-project.json",
+    JSON.stringify(projectJson(),null,2),"application/json");
+  $("projectFile").onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
+    try{ await applyProject(JSON.parse(await f.text()));
+      $("projectInfo").textContent="Project loaded from "+f.name; }
+    catch(err){ $("projectInfo").textContent="Load failed: "+err.message; } };
+  drawSweep(); draw();
+  loadCore();
+}
+if(typeof document!=="undefined"&&document.getElementById("gl")) init();
+</script>
+</body>
+</html>

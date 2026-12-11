@@ -1,0 +1,95 @@
+// AeroLab shared numerical core — C API. One physics engine for iPad, web, host tests.
+// All SI units. Wind vector = velocity of air relative to object, in object frame (m/s).
+// Forces are force exerted BY air ON object (N). Moments about mesh centroid (N*m).
+// Frame: +X aft, +Y up, +Z starboard/span. Wind at AoA a: V*(cos a, sin a, 0).
+// aero_lbm viscosity argument is DYNAMIC viscosity mu (Pa*s).
+// LBM field_out layout: index ((z*ny)+y)*nx+x, 4 floats per cell (u,v,w,p).
+#ifndef AEROCORE_H
+#define AEROCORE_H
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+const char* aero_version(void);
+const char* aero_last_error(void);
+
+// ISA standard atmosphere. out[6] = rho(kg/m3), T(K), p(Pa), mu(Pa*s), a(m/s), nu(m2/s)
+void aero_isa(double altitude_m, double out[6]);
+// Basic quantities. out[5] = q(Pa), Re, Mach, drag(N), lift(N) given Cd,Cl,ref area,ref length
+void aero_basic(double rho,double speed,double mu,double sound,double ref_area,double ref_len,
+                double cd,double cl,double out[5]);
+
+// Mesh handle management. format: "stl","obj","ply","3mf". Returns handle >=0 or -1.
+int  aero_mesh_load(const char* format, const unsigned char* data, size_t len);
+// Procedural samples: "wing" (tapered NACA0012 wing), "aircraft" (wing+fuselage+tail),
+// "sphere","cylinder","cube","airfoil" (extruded NACA0012). scale = characteristic size (m).
+int  aero_mesh_sample(const char* kind, double scale);
+void aero_mesh_free(int h);
+int  aero_mesh_vertex_count(int h);
+int  aero_mesh_triangle_count(int h);
+// Copies positions (3*vc floats) and indices (3*tc uint32). Either pointer may be NULL.
+void aero_mesh_copy(int h, float* positions, unsigned int* indices);
+// stats[16]: minx,miny,minz,maxx,maxy,maxz, surface_area, volume(signed,0 if open),
+// centroid xyz, components, degenerate_tris, nonmanifold_edges, boundary_edges, watertight(0/1)
+void aero_mesh_stats(int h, double stats[16]);
+
+// 3D constant-strength source/doublet panel method (incompressible potential flow).
+// cp_out: per-triangle Cp (tc doubles, may be NULL). diag[4]: panels used, Cl, Cd(pressure), residual.
+// ref_area for coefficients. Returns 0 on success.
+int aero_panel(int h, double vx,double vy,double vz, double rho, double ref_area,
+               double* cp_out, double force[3], double moment[3], double diag[4]);
+
+// Vortex-lattice wing analysis. Wing defined parametrically (also used for sweeps).
+// out[10]: Cl, Cdi, Cd_total_est, lift N, drag N, span efficiency e, root bending proxy,
+//          downwash angle deg at wing, Cl_alpha per rad, aspect ratio
+// spanwise_cl: n_span doubles (may be NULL).
+int aero_vlm(double span,double root_chord,double tip_chord,double sweep_deg,double dihedral_deg,
+             double alpha_deg,double speed,double rho,double cd_profile,
+             int n_span,int n_chord,double* spanwise_cl,double out[10]);
+
+// Prandtl lifting-line (elliptic/general via Fourier, taper input). out[6]: Cl,Cdi,e,Cl_alpha,alpha_i_deg,AR
+int aero_lifting_line(double span,double root_chord,double tip_chord,double alpha_deg,
+                      double cl_alpha_section,double out[6]);
+
+// Thin airfoil + boundary layer section analysis (NACA 4-digit).
+// out[10]: cl, cd_est, cm_c4, alpha_zero_lift_deg, cl_alpha_per_rad, transition_x/c,
+//          theta_te/c, H_te, separation_x/c (-1 none), stall_alpha_est_deg
+int aero_section(const char* naca4, double alpha_deg, double reynolds, double out[10]);
+
+// Skin-friction / component drag buildup.
+// out[6]: Cf, parasite Cd, pressure Cd est, induced Cd, total Cd, friction drag N
+int aero_drag_buildup(double reynolds,double wetted_area,double ref_area,double form_factor,
+                      double cl,double aspect_ratio,double efficiency,double q,double out[6]);
+
+// Lattice-Boltzmann D3Q19 CFD. Grid nx,ny,nz cells over domain box (meters) centered on mesh centroid.
+// sources: n_sources * 8 doubles: cx,cy,cz (center, m, object frame), dirx,diry,dirz (unit), speed, radius(m;<=0 = global inlet)
+// diag[8]: steps done, residual, Cd, Cl, max velocity, diverged(0/1), solid cells, mean density
+// field_out: optional (nx*ny*nz*4 floats: u,v,w,p) in object frame; caller allocates. May be NULL.
+// cp_out: optional per-triangle Cp sampled from near-surface pressure. May be NULL.
+// progress_cb may be NULL; return nonzero from it to cancel.
+typedef int (*aero_progress_cb)(double fraction, double residual, void* user);
+int aero_lbm(int h, int nx,int ny,int nz, double domain_x,double domain_y,double domain_z,
+             double rho,double viscosity,double ref_area,int steps,
+             const double* sources,int n_sources,
+             double force[3], double moment[3], double diag[8],
+             float* field_out, double* cp_out,
+             aero_progress_cb progress_cb, void* user);
+
+// 6-DOF rigid body step. state[13]: pos xyz, vel xyz, quat wxyz, angvel xyz (body frame)
+// force_world[3], torque_body[3], mass, inertia diag[3], dt. Integrates in place (RK4 for rotation approx: semi-implicit).
+void aero_rigid_step(double state[13], const double force_world[3], const double torque_body[3],
+                     double mass, const double inertia[3], double dt);
+
+// "Will this object fly?" in[12]: mass, wing_area, rho, speed, cl, cd, cl_max, thrust_available,
+//   cg_x_from_le, mac, neutral_point_x_from_le, prop_efficiency
+// out[12]: verdict code (0 insufficient info,1 insufficient lift,2 potentially capable,
+//   3 adequate lift insufficient thrust,4 potentially unstable,5 additional analysis),
+//   lift N, weight N, lift/weight, min level speed, stall speed, drag N, thrust required N,
+//   power required W, glide ratio, glide angle deg, sink rate m/s
+void aero_fly(const double in[12], double out[12]);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

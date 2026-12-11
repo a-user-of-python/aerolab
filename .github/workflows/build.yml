@@ -1,0 +1,69 @@
+name: Build AeroLab iOS
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - "core/**"
+      - ".github/workflows/build.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - "core/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Copy shared core and generate Xcode project
+        run: sh ios/ci_prepare.sh
+
+      - name: Build AeroLab (unsigned, iphoneos arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/AeroLab.xcodeproj \
+            -scheme AeroLab \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ios/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            build | tee ios/xcodebuild.log
+
+      - name: Package IPA
+        run: |
+          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/AeroLab.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "error: built app not found at $APP_PATH" >&2
+            find ios/DerivedData -name "*.app" -maxdepth 6 >&2 || true
+            exit 1
+          fi
+          rm -rf ios/Payload ios/AeroLab.ipa
+          mkdir -p ios/Payload
+          cp -R "$APP_PATH" ios/Payload/
+          (cd ios && zip -qry AeroLab.ipa Payload)
+          ls -lh ios/AeroLab.ipa
+          unzip -l ios/AeroLab.ipa | head -n 40
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AeroLab-ipa
+          path: ios/AeroLab.ipa
+          if-no-files-found: error
