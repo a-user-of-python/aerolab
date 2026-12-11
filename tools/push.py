@@ -26,7 +26,7 @@ def collect():
 def main():
     msg = sys.argv[1] if len(sys.argv) > 1 else "AeroLab update"
     files = collect()
-    # name scan: Sean's real name must never appear (check first+last from env-free list)
+    # name scan: the owner's real name must never appear (check first+last from env-free list)
     for rel, p in files.items():
         data = open(p, "rb").read()
         low = data.lower()
