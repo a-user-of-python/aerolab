@@ -7,7 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(aerocore STATIC
     src/geometry.cpp
     src/aero.cpp
-    src/lbm.cpp)
+    src/lbm.cpp
+    src/particles.cpp)
 target_include_directories(aerocore PUBLIC include)
 if(NOT EMSCRIPTEN)
     find_package(Threads REQUIRED)

@@ -167,6 +167,18 @@ int aero_lbm_live_dims(int id, int dims[3], double box[6]);
 // snapshot fluid cells), snapshot_seq (increments every publish).
 // Returns 0 ok, -1 bad id.
 int aero_lbm_live_snapshot(int id, float* field_out, double info[10]);
+// As aero_lbm_live_snapshot, plus a solid mask for particle exclusion:
+// solid_out (dims[0]*dims[1]*dims[2] bytes, same ((z*ny)+y)*nx+x layout;
+// may be NULL) receives 1 for a snapshot cell if ANY solver cell in that
+// snapshot cell's downsample block is solid, else 0. This is deliberately
+// conservative: a snapshot cell only partly covered by the body still
+// counts as solid, so the mask body can be up to one snapshot cell thicker
+// than the voxelized body on each side (never thinner). The mask is static
+// geometry: identical for every snapshot of a session. field_out and info
+// behave exactly as in aero_lbm_live_snapshot (either may be NULL).
+// Returns 0 ok, -1 bad id.
+int aero_lbm_live_snapshot2(int id, float* field_out, unsigned char* solid_out,
+                            double info[10]);
 // Pause/resume stepping. Pause blocks until the solver has parked between
 // steps (or finished); while paused the step is frozen and repeated
 // snapshots are byte-identical. Resume is non-blocking.
@@ -198,6 +210,99 @@ int aero_lbm_live_finish(int id, double force[3], double moment[3], double diag[
 // inputs.
 int aero_advect(const float* field, const int dims[3], const double box[6],
                 float* particles, int n, double dt);
+
+// ---- Particle trails (v1.4): shared core particle system ----
+// Tracer particles with line trails through a snapshot field, so iOS and
+// web render identical motion. Field layout/interpolation conventions are
+// aero_advect's: dims[3] cells over box[6] (min xyz, max xyz), 4 floats per
+// cell (u,v,w,p), samples at cell centres, trilinear interpolation, RK2
+// (midpoint) advection. dt is display-seconds (caller scales); the field
+// is real m/s, so directions and speed ratios are the field's.
+//
+// Lifetime is counted in passes, and trails do NOT fade: every trail
+// vertex carries alpha exactly 1.0. Each particle makes 3 passes through
+// the domain (its initial pass plus 2 more). A pass completes when the
+// particle exits the box (any face counts). If passes remain, it respawns
+// at a fresh uniformly random point in the upstream slab (the 3%-8% of
+// domain extent nearest the inflow side along wind_dir, random across the
+// full cross-section, no grid lanes) and starts the next pass. After the
+// 3rd pass exits, the particle despawns and is replaced by a fresh
+// particle spawned uniformly at random through the domain volume (like
+// the initial spawn) with passes reset to 3 and a randomized age stagger.
+// Particle count is constant. Every (re)spawn clears the trail, so no
+// line segment ever connects two lives or two passes. A respawned
+// particle does not advect further during the step that respawned it; its
+// trail that step is the single spawn point.
+//
+// Fallback despawn (generous limits, meant to be rare): a particle whose
+// age exceeds max_age (when max_age > 0), or that has been stuck for
+// ~1.5 display-seconds (pressed against the solid with no tangential
+// progress, or in near-zero velocity), despawns and is replaced fresh
+// exactly as after a 3rd pass. Pass respawns reset age to 0; initial and
+// replacement spawns start at a random age in [0, max_age) when
+// max_age > 0 (a random stagger up to 10 s when max_age <= 0, so enabling
+// a limit later still desyncs them).
+//
+// Solid exclusion: when solid is non-NULL (dims product bytes, 1 = solid,
+// e.g. from aero_lbm_live_snapshot2), advection substeps so no substep
+// moves more than ~0.4 snapshot cell (substep count capped per particle
+// per call, so an extreme dt*speed stops advancing rather than tunnelling),
+// and a candidate position inside a
+// solid cell (by containing cell), or whose straight substep segment
+// crosses one, is never accepted. On collision the displacement is
+// projected onto the tangent plane estimated from the solid-mask gradient
+// and retried once (slide along the surface); if that still lands in
+// solid or makes negligible progress, the particle stays at its last
+// fluid position and accumulates stuck time (see fallback above).
+// Particle positions and trail vertices are therefore never inside a
+// solid cell, and spawn points inside solid are rejection-sampled away.
+// (A rendered trail segment is the straight chord between two step
+// positions; keep dt small enough that one step moves ~a cell or less
+// and the chord hugs the surface the particle slid around.)
+// solid == NULL means NO exclusion (particles follow the field through
+// wherever it points); pass the mask whenever the field has a body in it.
+//
+// Create n particles (1..20000) each keeping trail_len history points
+// (2..128). seed drives a splitmix64 RNG: same seed + same call sequence
+// reproduces the same spawns; different seeds give different spawn sets;
+// seed 0 selects a fixed default seed (still reproducible). Particles
+// start unspawned: before the first aero_particles_step with dt > 0,
+// positions read (0,0,0) and trails are empty. The first such step spawns
+// them uniformly at random through the domain volume (not just the
+// inlet) with randomized ages, then advects them. Returns id >= 0, or -1
+// on bad inputs. Ids are never reused.
+int aero_particles_create(int n, int trail_len, unsigned long long seed);
+// Advance all particles by dt display-seconds through field. wind_dir is
+// the effective wind direction (need not be unit; NULL or a zero vector
+// means +X) and only chooses the upstream respawn slab. max_age <= 0
+// means no age limit. One trail point (position + speed there) is
+// recorded per particle per call when dt > 0. dt == 0 is a strict no-op
+// (paused): positions and trails are byte-identical across such calls,
+// and unspawned particles stay unspawned. Returns 0 ok, -1 on bad inputs
+// (bad id, NULL field/dims/box, non-positive dims or box extent, dt < 0
+// or non-finite, non-finite wind_dir/max_age). Calls on one id must be
+// serialized by the caller (different ids are independent).
+int aero_particles_step(int id, const float* field, const unsigned char* solid,
+                        const int dims[3], const double box[6],
+                        const double wind_dir[3], double dt, double max_age);
+// Write trail line segments into verts_out: vertex pairs (segment start,
+// segment end) between consecutive recorded points of the same particle
+// pass, particles in index order, each segment oldest-to-newest within a
+// particle. 5 floats per vertex: x, y, z, speed (m/s at record time),
+// alpha (always exactly 1.0; trails do not fade). There is no head/tail
+// marker vertex: segments only. Returns the number of vertices written
+// (always even), capped at max_verts by truncating whole segments.
+// verts_out == NULL returns the full vertex count that would be written
+// (max_verts ignored), for sizing a buffer. Returns -1 on bad id or
+// max_verts < 0.
+int aero_particles_trails(int id, float* verts_out, int max_verts);
+// Write current particle positions (3 floats xyz per particle, index
+// order) into pos_out, at most max_n particles. pos_out == NULL returns
+// the particle count (max_n ignored). Returns particles written, or -1
+// on bad id or max_n < 0.
+int aero_particles_positions(int id, float* pos_out, int max_n);
+// Free a particle system. Bad/already-freed ids are a no-op.
+void aero_particles_free(int id);
 
 #ifdef __cplusplus
 }

@@ -74,52 +74,37 @@ fragment float4 line_fragment(LineVertexOut in [[stage_in]]) {
     return float4(in.color, 1.0);
 }
 
-// MARK: - Live CFD particles + slice plane (v1.3)
-// Particle positions are body-frame metres from aero_advect through the
-// solver snapshot; colours are the local snapshot speed through the same
-// five-stop map as the model colouring. The slice texture is cut from
-// the same snapshot field on the CPU (velocity magnitude per cell).
+// MARK: - Live CFD flow lines + slice plane (v1.4)
+// Trail vertices are body-frame metres from the core particle system
+// (aero_particles_trails): each particle's recent path as line
+// segments, coloured on the CPU by speed through the same five-stop
+// map as the model colouring, at full opacity (alpha from the core is
+// a constant 1.0 — lines do not fade). Drawn as 1px .line primitives:
+// lines only, no dots or balls at the ends. The slice texture is cut
+// from the same snapshot field on the CPU (velocity magnitude per cell).
 
-struct ParticleUniforms {
-    float4x4 mvp;
-    float pointSize;
-    float alpha;
-    float2 pad;
-};
-
-struct ParticleVertexIn {
+struct TrailVertexIn {
     packed_float3 position;
-    packed_float3 color;
+    packed_float4 color;   // rgb by speed, a = core trail alpha (1.0)
 };
 
-struct ParticleVertexOut {
+struct TrailVertexOut {
     float4 position [[position]];
-    float3 color;
-    float pointSize [[point_size]];
+    float4 color;
 };
 
-vertex ParticleVertexOut particle_vertex(const device ParticleVertexIn *vertices [[buffer(0)]],
-                                         constant ParticleUniforms &u [[buffer(1)]],
-                                         uint vid [[vertex_id]]) {
-    ParticleVertexIn in = vertices[vid];
-    ParticleVertexOut out;
+vertex TrailVertexOut trail_vertex(const device TrailVertexIn *vertices [[buffer(0)]],
+                                   constant LineUniforms &u [[buffer(1)]],
+                                   uint vid [[vertex_id]]) {
+    TrailVertexIn in = vertices[vid];
+    TrailVertexOut out;
     out.position = u.mvp * float4(float3(in.position), 1.0);
-    out.color = float3(in.color);
-    out.pointSize = u.pointSize;
+    out.color = float4(in.color);
     return out;
 }
 
-fragment float4 particle_fragment(ParticleVertexOut in [[stage_in]],
-                                  constant ParticleUniforms &u [[buffer(1)]],
-                                  float2 pointCoord [[point_coord]]) {
-    // Round points with a soft edge.
-    float2 d = pointCoord - float2(0.5, 0.5);
-    float r2 = dot(d, d);
-    if (r2 > 0.25) {
-        discard_fragment();
-    }
-    float edge = smoothstep(0.25, 0.12, r2);
-    return float4(in.color, u.alpha * edge);
+fragment float4 trail_fragment(TrailVertexOut in [[stage_in]]) {
+    return in.color;
 }
 
 struct SliceUniforms {

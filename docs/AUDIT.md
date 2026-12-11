@@ -169,3 +169,20 @@ snapshots byte-identical, live finish matches blocking aero_lbm exactly,
 cancel running/paused. Web: pthread WASM build + COOP/COEP service worker for
 GitHub Pages; if the session thread cannot run, page says so and falls back
 to blocking run with progress only — no JS physics, no decorative animation.
+
+## v1.4 flow lines (device feedback: clipping, lines not balls, no fade, 3 passes)
+Particle system moved into the core (aero_particles_* + aero_lbm_live_snapshot2
+solid mask: snapshot cell solid if ANY solver cell in its block is solid,
+conservative by <=1 snapshot cell). Lines only: thin 1px trails of recorded
+positions, alpha exactly 1.0 (no fade, no head marker), colour by speed.
+Solid exclusion: substeps <=~0.4 snapshot cell, candidate/segment crossing
+solid never accepted, tangent slide retry, stuck ~1.5 display-seconds then
+despawn/replace; spawns rejection-sampled out of solid. Random spawn:
+uniform in upstream slab (3-8% of extent), no grid lanes, seed injectable
+for tests. Lifetime: 3 passes (any box exit completes a pass; respawn
+upstream with trail cleared between passes), then despawn + fresh random
+replacement; max-age/stuck fallback labelled in header. Gates: uniform
+trail exact + alpha=1, rotation trail on circle, 0 positions/trail vertices
+inside solid sphere (500x300 steps), spawn seed/coverage, dt=0 byte-identical,
+3-passes respawn pattern, web Node equivalents. Host/CI evidence only;
+device look/feel is the owner's verdict.

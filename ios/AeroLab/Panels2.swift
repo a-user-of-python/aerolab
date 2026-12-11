@@ -47,7 +47,7 @@ struct SolverPanel: View {
                 if state.stats?.watertight == false {
                     NoteText(text: "Mesh is not watertight: LBM solid detection may leak. Results carry that caveat.")
                 }
-                NoteText(text: "While it runs, the viewport shows the CFD itself: particles advected through the solver's live snapshot field plus a velocity slice plane, with step/residual/lift/drag readouts. Pause freezes solver and particles together; after finish the viewport keeps advecting through the FINAL field, labelled as such.")
+                NoteText(text: "While it runs, the viewport shows the CFD itself: thin flow lines tracing particle paths through the solver's live snapshot field (lines only, no dots; they cannot enter the solid model) plus a velocity slice plane, with step/residual/lift/drag readouts. Pause freezes solver and lines together; after finish the lines keep flowing through the FINAL field, labelled as such.")
                 LiveCFDControls(state: state)
             default:
                 NoteText(text: "3D constant-strength panel method on your mesh (incompressible potential flow, per-triangle Cp) plus vortex-lattice, lifting-line, NACA section and drag-buildup analysis of the wing below. Fast; no separation/stall physics in the panel solve. Panel limitation: no wake and no Kutta condition, so the panel method cannot produce wing lift (its lift/Cl are ~0 by construction) — read wing lift from the VLM diagnostic, and use the panel solve for surface Cp/pressure.")
@@ -108,7 +108,7 @@ struct SolverPanel: View {
                             .disabled(state.liveCancelRequested)
                     }
                     if state.livePaused {
-                        Text("PAUSED — solver and particles are frozen at step \(state.liveStep).")
+                        Text("PAUSED — solver and flow lines are frozen at step \(state.liveStep).")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.orange)
                     }

@@ -61,7 +61,7 @@ progress{width:100%;height:20px}
 </head>
 <body>
 <header>
-  <h1>AeroLab</h1><span class="sub">Virtual wind tunnel — one shared C++ core, web edition</span>
+  <h1>AeroLab</h1><span class="sub">Virtual wind tunnel — one shared C++ core, web edition v1.4</span>
   <span class="spacer"></span>
   <span id="coreStatus" role="status">Loading simulation core…</span>
   <label style="margin:0">Units
@@ -167,14 +167,23 @@ progress{width:100%;height:20px}
   <progress id="lbmProgress" value="0" max="1" hidden></progress>
   <div id="lbmStatus" class="small" aria-live="polite"></div>
   <div id="liveReadout" class="mono" aria-live="polite"></div>
-  <p class="small">While Level 3 runs, particles are advected through the solver's
-  actual published snapshots (core <span class="mono">aero_advect</span>) and the slice
-  plane colours the same snapshot field — no decorative animation. Pause freezes the
-  solver and the particles. After the run the field is labelled FINAL and does not loop.</p>
+  <p class="small">While Level 3 runs, thin lines draw the paths of particles through the
+  solver's actual published snapshots (core particle system,
+  <span class="mono">aero_particles_*</span>, fed the snapshot field plus its solid mask
+  from <span class="mono">aero_lbm_live_snapshot2</span>) and the slice plane colours the
+  same snapshot field — no decorative animation. Lines only, no head markers; colour is
+  speed. Particles spawn at random upstream positions, so the flow pattern is never the
+  same twice, and they cannot enter the solid model. A line does not fade: each particle
+  makes 3 passes through the domain (the line breaks at each respawn), then despawns and
+  is replaced by a fresh random particle. Pause freezes the solver and the particles.
+  After the run the field is labelled FINAL and does not loop.</p>
   <div class="row">
     <div><label for="particleCount">Particles (500–8000)</label>
       <input id="particleCount" type="range" min="500" max="8000" step="250" value="2500">
       <span id="particleCountVal" class="small">2500</span></div>
+    <div><label for="trailLength">Trail length (points per line, 4–64)</label>
+      <input id="trailLength" type="range" min="4" max="64" step="1" value="28">
+      <span id="trailLengthVal" class="small">28</span></div>
     <div><label for="particleScale">Particle time scale (display only; field is real m/s)</label>
       <select id="particleScale">
         <option value="0.05">particle time ×0.05</option>
@@ -202,7 +211,7 @@ progress{width:100%;height:20px}
     <span id="sliceMin">–</span><canvas id="sliceBar" width="256" height="14"
       style="flex:1;height:14px;border:1px solid var(--border);border-radius:4px"></canvas>
     <span id="sliceMax">–</span><span id="sliceLabel" class="small">no live field yet</span></div>
-  <label><input id="showParticles" type="checkbox" checked> Show particles + trails</label>
+  <label><input id="showParticles" type="checkbox" checked> Show particle lines</label>
 </section>
 </div>
 
@@ -403,8 +412,8 @@ const Pure = {
   // Trilinear sample of a live-snapshot field. dims=[nx,ny,nz],
   // box=[minx,miny,minz,maxx,maxy,maxz] (object frame, m), layout
   // ((z*ny)+y)*nx+x, 4 floats per cell (u,v,w,p). Returns [u,v,w,p] or
-  // null outside the box. Display sampling only (slice colours, particle
-  // colour/reseed checks) — particle motion itself is core aero_advect.
+  // null outside the box. Display sampling only (slice colours) —
+  // particle motion/seeding is the core particle system (v1.4).
   sampleBox(field,dims,box,p){
     const g=[0,0,0];
     for(let k=0;k<3;k++){
@@ -465,33 +474,6 @@ const Pure = {
     }
     return {nu,nv,values,min:mn,max:mx,uAxis:ua,vAxis:va,fixedAxis:fa,fixedValue:fixed};
   },
-  // Seed n particles on a plane upstream of the model, facing the wind:
-  // centre = box centre - windDir * (half extent along wind), random
-  // offsets in the perpendicular plane, clamped inside the box (inset
-  // 2%). depth01>0 spreads seeds through an upstream slab of that
-  // fraction of the wind-axis extent (initial fill only). rng: ()->[0,1).
-  seedParticles(n,box,windDir,rng,depth01){
-    const centre=[0,1,2].map(k=>(box[k]+box[k+3])/2);
-    const extent=[0,1,2].map(k=>box[k+3]-box[k]);
-    const wm=Math.hypot(...windDir)||1, d=windDir.map(x=>x/wm);
-    const up=Math.abs(d[1])<0.9?[0,1,0]:[0,0,1];
-    let side=[d[1]*up[2]-d[2]*up[1],d[2]*up[0]-d[0]*up[2],d[0]*up[1]-d[1]*up[0]];
-    const sm=Math.hypot(...side)||1; side=side.map(x=>x/sm);
-    const vert=[side[1]*d[2]-side[2]*d[1],side[2]*d[0]-side[0]*d[2],side[0]*d[1]-side[1]*d[0]];
-    const halfWind=0.5*(Math.abs(d[0])*extent[0]+Math.abs(d[1])*extent[1]+Math.abs(d[2])*extent[2]);
-    const out=new Float32Array(n*3);
-    for(let i=0;i<n;i++){
-      const along=-halfWind*0.92+(depth01?rng()*depth01*halfWind*1.4:0);
-      const a=(rng()*2-1)*halfWind*0.85, b=(rng()*2-1)*halfWind*0.85;
-      for(let k=0;k<3;k++){
-        let v=centre[k]+d[k]*along+side[k]*a+vert[k]*b;
-        const inset=extent[k]*0.02;
-        v=Pure.clamp(v,box[k]+inset,box[k+3]-inset);
-        out[i*3+k]=v;
-      }
-    }
-    return out;
-  },
   // average per-triangle scalars onto vertices (for per-vertex colour)
   triToVertex(triVals,indices,vc){
     const sum=new Float64Array(vc), cnt=new Float64Array(vc);
@@ -508,6 +490,11 @@ if(typeof globalThis!=="undefined") globalThis.AeroLabPure=Pure;
 /* ---------- core wrapper over the Emscripten module ---------- */
 function wrapCore(M){
   const cw=(n,r,a)=>M.cwrap(n,r,a);
+  // v1.4 API: cwrap of a missing export returns undefined on a stale
+  // build; turn that into a loud, named error at call time instead.
+  const cwOpt=(n,r,a)=>{ const f=M.cwrap(n,r,a);
+    return typeof f==="function"?f:()=>{ throw new Error(
+      "core build is missing "+n+" (v1.4 particle API) — rebuild with web/build_wasm.sh"); }; };
   const F={
     version:cw("aero_version","string",[]),
     lastError:cw("aero_last_error","string",[]),
@@ -538,7 +525,18 @@ function wrapCore(M){
     lbmLivePause:cw("aero_lbm_live_pause","number",["number","number"]),
     lbmLiveCancel:cw("aero_lbm_live_cancel","number",["number"]),
     lbmLiveFinish:cw("aero_lbm_live_finish","number",Array(5).fill("number")),
-    advect:cw("aero_advect","number",["number","number","number","number","number","number"])
+    advect:cw("aero_advect","number",["number","number","number","number","number","number"]),
+    lbmLiveSnapshot2:cwOpt("aero_lbm_live_snapshot2","number",
+      ["number","number","number","number"]),
+    particlesCreate:cwOpt("aero_particles_create","number",
+      ["number","number","bigint"]),
+    particlesStep:cwOpt("aero_particles_step","number",
+      ["number","number","number","number","number","number","number","number"]),
+    particlesTrails:cwOpt("aero_particles_trails","number",
+      ["number","number","number"]),
+    particlesPositions:cwOpt("aero_particles_positions","number",
+      ["number","number","number"]),
+    particlesFree:cwOpt("aero_particles_free",null,["number"])
   };
   function allocDoubles(n){ const p=M._malloc(n*8); if(!p) throw new Error("core out of memory"); return p; }
   function readDoubles(p,n){ return Array.from(M.HEAPF64.subarray(p/8,p/8+n)); }
@@ -675,6 +673,18 @@ function wrapCore(M){
         return {rc, info:read(),
           field:new Float32Array(M.HEAPF32.subarray(fieldP/4,fieldP/4+nFloats))};
       }); } finally{ M._free(fieldP); } },
+    // v1.4: snapshot plus solid mask (nCells bytes, 1 = solid cell, same
+    // ((z*ny)+y)*nx+x layout). The particle system needs the mask so
+    // lines can never enter the model.
+    lbmLiveSnapshot2(id,nFloats,nCells){
+      const fieldP=M._malloc(Math.max(4,nFloats*4));
+      const solidP=M._malloc(Math.max(1,nCells));
+      try{ return withDoubles(10,(p,read)=>{
+        const rc=F.lbmLiveSnapshot2(id,fieldP,solidP,p);
+        return {rc, info:read(),
+          field:new Float32Array(M.HEAPF32.subarray(fieldP/4,fieldP/4+nFloats)),
+          solid:new Uint8Array(M.HEAPU8.subarray(solidP,solidP+nCells))};
+      }); } finally{ M._free(fieldP); M._free(solidP); } },
     lbmLivePause:(id,pause)=>F.lbmLivePause(id,pause?1:0),
     lbmLiveCancel:id=>F.lbmLiveCancel(id),
     // Joins the solver thread, frees the session. cp: per-triangle (tc).
@@ -696,7 +706,72 @@ function wrapCore(M){
     // Persistent heap buffers for per-frame advection: setField once per
     // snapshot, advect per render frame without re-copying the field.
     makeAdvectBuffer:(nFieldFloats,maxParticles)=>
-      makeAdvectBuffer(nFieldFloats,maxParticles)
+      makeAdvectBuffer(nFieldFloats,maxParticles),
+    /* ---- v1.4 core particle system (aero_particles_*) ----
+       Seeding, respawn, solid exclusion and trails all live in the
+       core; JS only hands it the snapshot field + solid mask and
+       draws the trail segment vertices it returns. Guarantees from
+       core: never inside solid, random upstream respawn, trail
+       cleared on respawn, dt=0 is a no-op, trail alpha constant 1.0
+       (no fade; a particle lives 3 passes, then despawns and is
+       replaced by a fresh random particle).
+       seed: JS number (safe integer) or BigInt; the core parameter
+       is unsigned long long and the WASM build uses WASM_BIGINT, so
+       it crosses as a BigInt. */
+    makeParticles(n,trailLen,seed){
+      const id=F.particlesCreate(n,trailLen,BigInt(seed));
+      if(id<0) throw new Error(F.lastError()||
+        ("aero_particles_create failed (code "+id+")"));
+      const maxVerts=Math.max(2,n*Math.max(0,trailLen-1)*2);
+      const trailsP=M._malloc(maxVerts*5*4);
+      const posP=M._malloc(Math.max(4,n*3*4));
+      const dimsP=M._malloc(12), boxP=M._malloc(48), windP=M._malloc(24);
+      if(!trailsP||!posP||!dimsP||!boxP||!windP)
+        throw new Error("core out of memory");
+      let fieldP=0, solidP=0, fieldCap=0, solidCap=0, disposed=false;
+      return { id, n, trailLen, maxVerts,
+        // Copy the latest snapshot into persistent heap buffers
+        // (reallocated only when a bigger snapshot arrives).
+        setField(field,solid){
+          if(field.length>fieldCap){ if(fieldP) M._free(fieldP);
+            fieldCap=field.length; fieldP=M._malloc(Math.max(4,fieldCap*4)); }
+          if(solid.length>solidCap){ if(solidP) M._free(solidP);
+            solidCap=solid.length; solidP=M._malloc(Math.max(1,solidCap)); }
+          if(!fieldP||!solidP) throw new Error("core out of memory");
+          M.HEAPF32.set(field,fieldP/4);
+          M.HEAPU8.set(solid,solidP);
+        },
+        // Advance through the field set by setField. dt in particle
+        // seconds (frame dt x display time scale); maxAge caps a
+        // particle's age in the same seconds before respawn.
+        step(dims,box,windDir,dt,maxAge){
+          if(!fieldP) throw new Error("particle system has no snapshot field yet");
+          M.HEAPU32.set(dims,dimsP/4);
+          M.HEAPF64.set(box,boxP/8);
+          M.HEAPF64.set(windDir,windP/8);
+          return F.particlesStep(id,fieldP,solidP,dimsP,boxP,windP,dt,maxAge);
+        },
+        // Trail segment vertices, 5 floats each: x,y,z,speed,alpha.
+        // verts is a heap view — consume/copy before the next core
+        // call that could grow memory.
+        trails(){
+          const count=F.particlesTrails(id,trailsP,maxVerts);
+          return {count,
+            verts:M.HEAPF32.subarray(trailsP/4,trailsP/4+count*5)};
+        },
+        positions(){
+          const count=F.particlesPositions(id,posP,n);
+          return {count,
+            pos:new Float32Array(M.HEAPF32.subarray(posP/4,posP/4+count*3))};
+        },
+        dispose(){
+          if(disposed) return; disposed=true;
+          F.particlesFree(id);
+          for(const ptr of [trailsP,posP,dimsP,boxP,windP,fieldP,solidP])
+            if(ptr) M._free(ptr);
+        }
+      };
+    }
   };
   function makeAdvectBuffer(nFieldFloats,maxParticles){
     const fieldP=M._malloc(Math.max(4,nFieldFloats*4));
@@ -731,9 +806,10 @@ const S={ core:null, handle:-1, mesh:null, stats:null, meshName:"", meshBytes:nu
   stale:{results:false,sweep:false,fly:false,cp:false,lbmField:false,force:false},
   sources:[{name:"Freestream",kind:"global",speed:30,dir:[1,0,0],center:[0,0,0],radius:0}],
   cam:{az:-0.7,el:0.45,dist:8,target:[0,0,0]}, lbmWorker:null,
-  // v1.3 live CFD view state. phase: idle|running|paused|final|cancelled|diverged
-  live:{phase:"idle",field:null,dims:null,box:null,info:null,wind:null,
-        particles:null,prev:null,ages:null,stillFor:null,advectBuf:null,
+  // live CFD view state (v1.3 snapshots, v1.4 core particle lines).
+  // phase: idle|running|paused|final|cancelled|diverged
+  live:{phase:"idle",field:null,solid:null,dims:null,box:null,info:null,wind:null,
+        partSys:null,partCount:0,
         raf:0,lastT:0,runWindSpeed:0,stale:false} };
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function num(id){ const v=parseFloat($(id).value); return isFinite(v)?v:0; }
@@ -818,13 +894,16 @@ async function loadCore(){
       document.head.appendChild(s); });
     if(typeof createAeroCore!=="function") throw new Error("aerocore.js did not define createAeroCore()");
     const M=await createAeroCore();
-    // Loud failure on a stale core (v1.2 rule, extended to v1.3 live API):
-    // a wasm without the live symbols must not silently degrade.
+    // Loud failure on a stale core (v1.2 rule, extended to the v1.3
+    // live API and the v1.4 particle API): a wasm without the symbols
+    // must not silently degrade.
     for(const sym of ["_aero_effective_wind","_aero_wind_angles","_aero_vlm_wind",
         "_aero_sweep","_aero_panel","_aero_lbm","_aero_fly",
         "_aero_lbm_live_start","_aero_lbm_live_dims","_aero_lbm_live_snapshot",
         "_aero_lbm_live_pause","_aero_lbm_live_cancel","_aero_lbm_live_finish",
-        "_aero_advect"])
+        "_aero_advect","_aero_lbm_live_snapshot2","_aero_particles_create",
+        "_aero_particles_step","_aero_particles_trails",
+        "_aero_particles_positions","_aero_particles_free"])
       if(typeof M[sym]!=="function")
         throw new Error("aerocore.wasm beside this page is an old build (missing "+
           sym.slice(1)+"); rebuild with web/build_wasm.sh or use the CI-deployed site");
@@ -1136,8 +1215,8 @@ let lineProg=null;
 function makeLineProg(){
   const VS2=`#version 300 es
   layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol;
-  uniform mat4 uMVP; uniform float uPointSize; out vec3 vC;
-  void main(){vC=aCol;gl_PointSize=uPointSize;gl_Position=uMVP*vec4(aPos,1.0);}`;
+  uniform mat4 uMVP; out vec3 vC;
+  void main(){vC=aCol;gl_Position=uMVP*vec4(aPos,1.0);}`;
   const FS2=`#version 300 es
   precision highp float; in vec3 vC; out vec4 o; void main(){o=vec4(vC,1.0);}`;
   const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);return s;};
@@ -1145,32 +1224,50 @@ function makeLineProg(){
   gl.attachShader(p,sh(gl.VERTEX_SHADER,VS2));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS2));
   gl.linkProgram(p); return p;
 }
-/* ---- v1.3 live view rendering: particles+trails, slice plane ---- */
-let partVAO=null, partBuf=null, partCount=0, trailCount=0;
-let sliceVAO=null, sliceCount=0;
-function uploadParticles(){
-  if(!gl||!S.live.particles) { partCount=0; trailCount=0; return; }
-  const p=S.live.particles, prev=S.live.prev, n=p.length/3;
-  const vmax=Math.max(1e-9,(S.live.info&&S.live.info[6])||S.live.runWindSpeed||1);
-  // interleaved pos3 col3 for points, then trail segments prev->curr
-  const data=new Float32Array(n*6+n*12);
-  for(let i=0;i<n;i++){
-    const s=Pure.sampleBox(S.live.field,S.live.dims,S.live.box,
-      [p[i*3],p[i*3+1],p[i*3+2]]);
-    const sp=s?Math.hypot(s[0],s[1],s[2]):0;
-    const c=Pure.colormap(sp/vmax);
-    data.set([p[i*3],p[i*3+1],p[i*3+2],c[0],c[1],c[2]],i*6);
-    const o=n*6+i*12;
-    data.set([prev[i*3],prev[i*3+1],prev[i*3+2],c[0]*0.55,c[1]*0.55,c[2]*0.55,
-              p[i*3],p[i*3+1],p[i*3+2],c[0],c[1],c[2]],o);
+/* ---- live view rendering: particle lines (v1.4), slice plane ----
+   Trails come from the core particle system as segment vertices
+   (x,y,z,speed,alpha — 5 floats, uploaded as-is). Drawn as thin
+   1px GL lines, colour by speed via the same colour map as
+   Pure.colormap (stops duplicated in the shader), alpha from the
+   core (constant 1.0: lines do not fade). No head markers/points. */
+let partVAO=null, partBuf=null, trailVertCount=0, trailProg=null;
+function makeTrailProg(){
+  const VS3=`#version 300 es
+  layout(location=0) in vec3 aPos; layout(location=1) in vec2 aSpeedAlpha;
+  uniform mat4 uMVP; uniform float uVmax; out vec3 vC; out float vA;
+  vec3 cmap(float t){
+    float x=clamp(t,0.0,1.0)*6.0;
+    vec3 c=mix(vec3(0.19,0.07,0.55),vec3(0.13,0.35,0.85),clamp(x,0.0,1.0));
+    c=mix(c,vec3(0.10,0.75,0.80),clamp(x-1.0,0.0,1.0));
+    c=mix(c,vec3(0.25,0.85,0.35),clamp(x-2.0,0.0,1.0));
+    c=mix(c,vec3(0.95,0.90,0.20),clamp(x-3.0,0.0,1.0));
+    c=mix(c,vec3(0.98,0.50,0.10),clamp(x-4.0,0.0,1.0));
+    c=mix(c,vec3(0.75,0.08,0.05),clamp(x-5.0,0.0,1.0));
+    return c;
   }
+  void main(){ vC=cmap(aSpeedAlpha.x/uVmax); vA=aSpeedAlpha.y;
+    gl_Position=uMVP*vec4(aPos,1.0); }`;
+  const FS3=`#version 300 es
+  precision highp float; in vec3 vC; in float vA; out vec4 o;
+  void main(){ o=vec4(vC,vA); }`;
+  const sh=(t,src)=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s;};
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,VS3));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,FS3));
+  gl.linkProgram(p); return p;
+}
+function uploadTrails(){
+  trailVertCount=0;
+  if(!gl||!S.live.partSys) return;
+  const {count,verts}=S.live.partSys.trails();
+  if(count<=0) return;
   if(!partVAO){ partVAO=gl.createVertexArray(); partBuf=gl.createBuffer(); }
   gl.bindVertexArray(partVAO);
   gl.bindBuffer(gl.ARRAY_BUFFER,partBuf);
-  gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
-  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
-  partCount=n; trailCount=n*2;
+  gl.bufferData(gl.ARRAY_BUFFER,verts,gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,20,0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,2,gl.FLOAT,false,20,12);
+  trailVertCount=count;
 }
 function uploadSlice(){
   sliceCount=0;
@@ -1280,15 +1377,22 @@ function draw(){
     if(!lineProg) lineProg=makeLineProg();
     gl.useProgram(lineProg);
     gl.uniformMatrix4fv(gl.getUniformLocation(lineProg,"uMVP"),false,mvp);
-    gl.uniform1f(gl.getUniformLocation(lineProg,"uPointSize"),3*dpr);
     gl.bindVertexArray(lineVAO);
     gl.lineWidth(2);
     gl.drawArrays(gl.LINES,0,lineCount);
-    // live particles + trails (positions from core aero_advect)
-    if(partVAO&&partCount&&S.live.field&&!S.live.stale&&$("showParticles").checked){
+    // live particle lines: thin (1px) GL lines only, no head markers;
+    // vertices/speed/alpha from the core particle system.
+    if(partVAO&&trailVertCount&&S.live.field&&!S.live.stale&&$("showParticles").checked){
+      if(!trailProg) trailProg=makeTrailProg();
+      gl.useProgram(trailProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(trailProg,"uMVP"),false,mvp);
+      const vmax=Math.max(1e-9,(S.live.info&&S.live.info[6])||S.live.runWindSpeed||1);
+      gl.uniform1f(gl.getUniformLocation(trailProg,"uVmax"),vmax);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+      gl.lineWidth(1);
       gl.bindVertexArray(partVAO);
-      gl.drawArrays(gl.LINES,partCount,trailCount);
-      gl.drawArrays(gl.POINTS,0,partCount);
+      gl.drawArrays(gl.LINES,0,trailVertCount);
+      gl.disable(gl.BLEND);
     }
   }
 }
@@ -1486,8 +1590,10 @@ function solveDrag(){
 /* LBM in a Web Worker (separate core instance; mesh recreated there).
    v1.3: live session first — solver on a core-owned thread inside the
    worker (pthread build aerocore-mt.js when cross-origin isolated),
-   snapshots posted to the page at <=20 Hz, particles advected on the
-   main thread through the latest snapshot via core aero_advect.
+   snapshots posted to the page at <=20 Hz. v1.4: snapshots use
+   aero_lbm_live_snapshot2 so the solid mask travels with the field;
+   the core particle system runs on the main thread through the
+   latest snapshot and draws thin trail lines.
    If snapshots never advance (single-threaded WASM: no
    SharedArrayBuffer / no isolation, so the core session thread cannot
    run), the page says so and falls back to the blocking aero_lbm
@@ -1503,13 +1609,13 @@ function loadMesh(m){
 }
 function livePoll(){
   if(!live) return;
-  const snap=core.lbmLiveSnapshot(live.id,live.nFloats);
+  const snap=core.lbmLiveSnapshot2(live.id,live.nFloats,live.nCells);
   if(snap.rc!==0) throw new Error("live snapshot failed (code "+snap.rc+")");
   const state=Math.round(snap.info[7]);
   if(snap.info[9]!==live.lastSeq||state>=2){
     live.lastSeq=snap.info[9];
-    postMessage({type:"snapshot",info:snap.info,field:snap.field.buffer},
-      [snap.field.buffer]);
+    postMessage({type:"snapshot",info:snap.info,field:snap.field.buffer,
+      solid:snap.solid.buffer},[snap.field.buffer,snap.solid.buffer]);
   }
   if(state>=2) liveFinish(state);
 }
@@ -1517,13 +1623,13 @@ function liveFinish(state){
   if(!live) return;
   const L=live; live=null;
   clearInterval(L.timer);
-  const snap=core.lbmLiveSnapshot(L.id,L.nFloats);
+  const snap=core.lbmLiveSnapshot2(L.id,L.nFloats,L.nCells);
   const fin=core.lbmLiveFinish(L.id,L.tc);
   core.meshFree(L.h);
   postMessage({type:"done",live:true,state,rc:fin.rc,force:fin.force,
     moment:fin.moment,diag:fin.diag,info:snap.info,dims:L.dims,box:L.box,
-    field:snap.field.buffer,cp:fin.cp.buffer},
-    [snap.field.buffer,fin.cp.buffer]);
+    field:snap.field.buffer,solid:snap.solid.buffer,cp:fin.cp.buffer},
+    [snap.field.buffer,snap.solid.buffer,fin.cp.buffer]);
 }
 onmessage=async ev=>{
   const m=ev.data;
@@ -1563,6 +1669,7 @@ onmessage=async ev=>{
         core.meshFree(h);
         throw new Error("live session dims failed (code "+d.rc+")"); }
       live={id,h,tc,dims:d.dims,box:d.box,
+        nCells:d.dims[0]*d.dims[1]*d.dims[2],
         nFloats:d.dims[0]*d.dims[1]*d.dims[2]*4,lastSeq:-1,timer:0};
       postMessage({type:"started",dims:d.dims,box:d.box,tc});
       live.timer=setInterval(()=>{ try{ livePoll(); }
@@ -1571,9 +1678,10 @@ onmessage=async ev=>{
       livePoll();
     } else if(m.type==="pause"){
       if(live){ const rc=core.lbmLivePause(live.id,m.pause?1:0);
-        const snap=core.lbmLiveSnapshot(live.id,live.nFloats);
+        const snap=core.lbmLiveSnapshot2(live.id,live.nFloats,live.nCells);
         postMessage({type:"pause-ack",pause:!!m.pause,rc,info:snap.info,
-          field:snap.field.buffer},[snap.field.buffer]); }
+          field:snap.field.buffer,solid:snap.solid.buffer},
+          [snap.field.buffer,snap.solid.buffer]); }
     } else if(m.type==="cancel"){
       if(live) core.lbmLiveCancel(live.id);
       // poll loop observes state=3 and finishes; page terminates us
@@ -1596,11 +1704,11 @@ const LIVE_STATE_NAMES=["running","paused","done","cancelled","diverged"];
 function clearLiveView(){
   const L=S.live;
   if(L.raf) cancelAnimationFrame(L.raf);
-  if(L.advectBuf){ L.advectBuf.dispose(); }
-  S.live={phase:"idle",field:null,dims:null,box:null,info:null,wind:null,
-    particles:null,prev:null,ages:null,stillFor:null,advectBuf:null,
+  if(L.partSys){ L.partSys.dispose(); }
+  S.live={phase:"idle",field:null,solid:null,dims:null,box:null,info:null,wind:null,
+    partSys:null,partCount:0,
     raf:0,lastT:0,runWindSpeed:0,stale:false};
-  partCount=0; trailCount=0; sliceCount=0;
+  trailVertCount=0; sliceCount=0;
   $("liveReadout").textContent="";
   updateSliceLegend(null);
 }
@@ -1617,48 +1725,51 @@ function liveReadout(){
     `${phase} · step ${Math.round(i[0])}/${Math.round(i[1])} · residual ${Pure.fmt(i[2])} · `+
     `lift now ${fmtU("force",ld.lift)} · drag now ${fmtU("force",ld.drag)} · `+
     `max velocity ${fmtU("speed",i[6])} · solver ${state} · snapshot #${Math.round(i[9])}\n`+
-    `particles: ${L.particles?L.particles.length/3:0}, particle time ×${$("particleScale").value} `+
+    `particles: ${L.partSys?L.partCount:0}, particle time ×${$("particleScale").value} `+
     `(display scale; field is real m/s), colour = speed 0–${fmtU("speed",Math.max(i[6],1e-9))}`+
     (L.stale?"\n⚠ inputs changed since this run started — live field hidden, result will be labelled STALE":"");
 }
-function seedLiveParticles(initial){
-  const L=S.live, n=Math.round(num("particleCount"))||2500;
-  const wind=(L.wind&&Math.hypot(...L.wind)>1e-9)?L.wind:[1,0,0];
-  L.particles=Pure.seedParticles(n,L.box,wind,Math.random,initial?0.55:0);
-  L.prev=new Float32Array(L.particles);
-  L.ages=new Float32Array(n); L.stillFor=new Float32Array(n);
-  for(let i=0;i<n;i++) L.ages[i]=Math.random()*5;
-}
-function reseedOne(i){
+// (Re)create the core particle system from the count/trail-length
+// controls, with a fresh time-based seed so the random upstream
+// spawns differ every run. The latest snapshot (field + solid mask)
+// is handed over immediately if one exists.
+function createLiveParticles(){
   const L=S.live;
-  const wind=(L.wind&&Math.hypot(...L.wind)>1e-9)?L.wind:[1,0,0];
-  const p=Pure.seedParticles(1,L.box,wind,Math.random,0);
-  L.particles.set(p,i*3); L.prev.set(p,i*3);
-  L.ages[i]=0; L.stillFor[i]=0;
+  if(L.partSys){ L.partSys.dispose(); L.partSys=null; }
+  trailVertCount=0;
+  if(!S.core) return;
+  const n=Math.round(num("particleCount"))||2500;
+  const trailLen=Math.max(4,Math.min(64,Math.round(num("trailLength"))||28));
+  const seed=(BigInt(Date.now())<<32n)^
+    BigInt(Math.floor(Math.random()*4294967296));
+  try{
+    L.partSys=S.core.makeParticles(n,trailLen,seed);
+    L.partCount=n;
+    if(L.field&&L.solid) L.partSys.setField(L.field,L.solid);
+  }catch(err){
+    L.partSys=null; L.partCount=0;
+    $("lbmStatus").textContent="Particle system failed: "+err.message;
+  }
 }
 function liveFrame(t){
   const L=S.live;
   L.raf=0;
   if(L.phase!=="running"&&L.phase!=="final") return; // paused/cancelled: frozen
-  if(!L.field||!L.particles||!L.advectBuf) return;
+  if(!L.field||!L.partSys) return;
   const dtReal=L.lastT?Math.min(0.05,(t-L.lastT)/1000):0.016;
   L.lastT=t;
   if($("showParticles").checked&&!L.stale){
-    L.prev.set(L.particles);
     const scale=parseFloat($("particleScale").value)||0.2;
-    L.advectBuf.advect(L.dims,L.box,L.particles,dtReal*scale);
-    const stillThresh=Math.max(0.01,0.001*L.runWindSpeed);
-    for(let i=0;i<L.ages.length;i++){
-      L.ages[i]+=dtReal;
-      const p=[L.particles[i*3],L.particles[i*3+1],L.particles[i*3+2]];
-      const s=Pure.sampleBox(L.field,L.dims,L.box,p);
-      if(!s||L.ages[i]>10){ reseedOne(i); continue; }
-      const sp=Math.hypot(s[0],s[1],s[2]);
-      if(sp<stillThresh){ L.stillFor[i]+=dtReal;
-        if(L.stillFor[i]>1.5) reseedOne(i);
-      } else L.stillFor[i]=0;
-    }
-    uploadParticles();
+    const wind=(L.wind&&Math.hypot(...L.wind)>1e-9)?L.wind:[1,0,0];
+    const wm=Math.hypot(...wind), windDir=wind.map(x=>x/wm);
+    // Age cap in particle seconds: ~25 domain-crossing times at the
+    // run wind speed, so wake particles live long but a particle
+    // stuck in near-stagnant flow eventually respawns upstream.
+    const diag=Math.hypot(L.box[3]-L.box[0],L.box[4]-L.box[1],L.box[5]-L.box[2]);
+    const maxAge=L.runWindSpeed>0.1?
+      Math.max(5,Math.min(120,25*diag/L.runWindSpeed)):60;
+    L.partSys.step(L.dims,L.box,windDir,dtReal*scale,maxAge);
+    uploadTrails();
   }
   draw();
   L.raf=requestAnimationFrame(liveFrame);
@@ -1669,10 +1780,10 @@ function ensureLiveLoop(){
     L.lastT=0; L.raf=requestAnimationFrame(liveFrame);
   }
 }
-function onLiveSnapshot(field,info){
+function onLiveSnapshot(field,solid,info){
   const L=S.live;
-  L.field=field; L.info=info;
-  if(L.advectBuf) L.advectBuf.setField(field);
+  L.field=field; L.solid=solid; L.info=info;
+  if(L.partSys&&solid) L.partSys.setField(field,solid);
   if(L.phase==="running"||L.phase==="paused"){
     const st=Math.round(info[7]);
     if(st===1) L.phase="paused"; else if(st===0) L.phase="running";
@@ -1717,6 +1828,7 @@ function solveLbm(){
       S.live.phase=state===3?"cancelled":"diverged";
       if(S.live.raf) cancelAnimationFrame(S.live.raf); S.live.raf=0;
       if(r.field&&r.dims){ S.live.field=new Float32Array(r.field);
+        S.live.solid=r.solid?new Uint8Array(r.solid):null;
         S.live.dims=r.dims; S.live.box=r.box; S.live.info=r.info;
         uploadSlice(); }
       liveReadout(); draw();
@@ -1740,8 +1852,10 @@ function solveLbm(){
       // snapshot, labelled FINAL — solver is done, this is not playback.
       S.live.phase="final"; S.live.field=S.field; S.live.dims=r.dims;
       S.live.box=r.box; S.live.info=r.info;
-      if(S.live.advectBuf) S.live.advectBuf.setField(S.field);
-      if(!S.live.particles) seedLiveParticles(true);
+      S.live.solid=r.solid?new Uint8Array(r.solid):null;
+      if(S.live.partSys&&S.live.solid)
+        S.live.partSys.setField(S.field,S.live.solid);
+      if(!S.live.partSys) createLiveParticles();
       uploadSlice(); liveReadout(); ensureLiveLoop();
     } else {
       S.fieldMeta={nx,ny,nz,dom,centroid:[st[8],st[9],st[10]],wind:e.wind.slice()};
@@ -1830,9 +1944,7 @@ function solveLbm(){
         payload.bytes=bytesCopy;
       } else if(m.type==="started"){
         S.live.phase="running"; S.live.dims=m.dims; S.live.box=m.box;
-        S.live.advectBuf=S.core.makeAdvectBuffer(
-          m.dims[0]*m.dims[1]*m.dims[2]*4,8000);
-        seedLiveParticles(true);
+        createLiveParticles();
         setButtonsRunning(true);
         status.textContent=`LBM live: solver running, snapshot field ${m.dims.join("×")} — particles/slice from real solver snapshots.`;
         stallTimer=setTimeout(()=>{
@@ -1845,9 +1957,11 @@ function solveLbm(){
       } else if(m.type==="snapshot"){
         if(m.info[0]>0){ sawLiveStep=true; clearTimeout(stallTimer); }
         prog.value=m.info[1]>0?m.info[0]/m.info[1]:0;
-        onLiveSnapshot(new Float32Array(m.field),m.info);
+        onLiveSnapshot(new Float32Array(m.field),
+          m.solid?new Uint8Array(m.solid):null,m.info);
       } else if(m.type==="pause-ack"){
-        onLiveSnapshot(new Float32Array(m.field),m.info);
+        onLiveSnapshot(new Float32Array(m.field),
+          m.solid?new Uint8Array(m.solid):null,m.info);
         // User intent wins over a snapshot taken before the solver
         // thread observed the pause flag.
         S.live.phase=m.pause?"paused":"running";
@@ -2146,11 +2260,18 @@ function init(){
     b.onclick=()=>{ try{ solvers[b.dataset.solve](); }
       catch(e){ addResult("Solver error",["error"],[["Message",e.message]]); } });
   // lbmPause/lbmCancel are rebound per run inside solveLbm().
+  const recreateParticles=()=>{
+    if(S.live.box&&(S.live.phase==="running"||S.live.phase==="final"||
+       S.live.phase==="paused")){ createLiveParticles(); uploadTrails(); draw(); }
+    liveReadout();
+  };
   $("particleCount").addEventListener("input",()=>{
     $("particleCountVal").textContent=$("particleCount").value;
-    if(S.live.box&&(S.live.phase==="running"||S.live.phase==="final"||
-       S.live.phase==="paused")){ seedLiveParticles(true); uploadParticles(); draw(); }
-    liveReadout();
+    recreateParticles();
+  });
+  $("trailLength").addEventListener("input",()=>{
+    $("trailLengthVal").textContent=$("trailLength").value;
+    recreateParticles();
   });
   $("particleScale").addEventListener("change",liveReadout);
   for(const id of ["sliceAxis","sliceQty","slicePos"])

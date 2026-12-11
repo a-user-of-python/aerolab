@@ -5,6 +5,7 @@ Single-page virtual wind tunnel in `docs/index.html` (GitHub Pages serves
 `core/include/aerocore.h`) compiled to WebAssembly — there is no second
 physics engine in JavaScript. JS does UI, WebGL2 rendering, unit conversion,
 colour mapping, and streamline tracing through the core's LBM field.
+Particle seeding/motion/trails are core-owned too (v1.4).
 
 If `aerocore.js`/`aerocore.wasm` are missing, the page shows a clear
 "simulation core not loaded" banner and computes nothing. It never fakes
@@ -16,7 +17,7 @@ results.
 |---|---|
 | `docs/index.html` | The whole app: inline CSS/JS, raw WebGL2 renderer, no CDN deps (works offline once the core is beside it) |
 | `docs/aerocore.js` + `docs/aerocore.wasm` | Single-threaded Emscripten build of `core/src/*.cpp` (generated, not hand-written) |
-| `docs/aerocore-mt.js` + `docs/aerocore-mt.wasm` | Pthread build for the v1.3 live LBM session worker (generated) |
+| `docs/aerocore-mt.js` + `docs/aerocore-mt.wasm` | Pthread build for the live LBM session worker (generated) |
 | `docs/coi.js` | Service worker injecting COOP/COEP headers client-side so GitHub Pages pages become cross-origin-isolated (SharedArrayBuffer for pthreads); caches nothing |
 | `web/build_wasm.sh` | Builds the core into `docs/` |
 | `web/test_node.mjs` | Node verification: page logic + mock marshalling + real-core smoke tests when built |
@@ -36,21 +37,39 @@ The build uses `-sMODULARIZE=1 -sEXPORT_NAME=createAeroCore`, exports the
 `aero_*` C API plus `malloc/free`, and the runtime methods the page needs
 (`cwrap`, `addFunction` for the LBM progress callback, heap views).
 
-**Threads / live CFD view (v1.3):** `build_wasm.sh` produces two builds.
+**Threads / live CFD view (v1.3, particle lines v1.4):**
+`build_wasm.sh` produces two builds from one shared export list.
 `aerocore.*` is single-threaded (main thread + fallback) and
 `aerocore-mt.*` is the pthread build (`-pthread -sPTHREAD_POOL_SIZE=8`;
 `AEROLAB_SKIP_MT=1` skips it). Level 3 first tries a **live session**:
 the solver runs on a core-owned thread inside a Web Worker
 (`aero_lbm_live_*`), snapshots (downsampled field ≤64³, step/residual/
-force/state) post to the page at ≤20 Hz, particles are advected per
-render frame through the latest snapshot by core `aero_advect` (RK2,
-trilinear — no JS physics), and a slice plane colours the same snapshot
+force/state) post to the page at ≤20 Hz. Since v1.4 snapshots use
+`aero_lbm_live_snapshot2`, so the solid mask travels with the field,
+and the **core particle system** (`aero_particles_create/step/trails/
+positions/free`, running on the main thread through the latest
+snapshot) owns seeding, respawn, solid exclusion and trails — no JS
+physics, no JS seeding. The page draws the returned trail segments as
+thin 1px WebGL lines only (no head markers/points), coloured by speed
+via the page colour map, alpha taken from the core (constant 1.0:
+lines do not fade). Particles spawn at random upstream positions
+(time-based seed, recreated when the particle-count or trail-length
+slider changes), cannot enter solid cells, make 3 passes through the
+domain (trail breaks at each respawn), then despawn and are replaced
+by a fresh random particle. A slice plane colours the same snapshot
 (velocity magnitude, or vorticity magnitude computed from snapshot
-gradients and labelled as such). Pause freezes solver and particles;
-cancel ends the session; after finish the field is labelled FINAL and
-particles advect through the frozen final snapshot — there is no
-playback loop. Particle time scale is a labelled display multiplier;
-the field is real m/s.
+gradients and labelled as such). Pause freezes solver and particles
+(no particle step while paused); cancel ends the session; after
+finish the field is labelled FINAL and particles keep stepping
+through the frozen final snapshot — there is no playback loop.
+Particle time scale is a labelled display multiplier (frame dt ×
+scale is the step dt); the field is real m/s. The u64 particle seed
+crosses the WASM boundary as a JS BigInt (WASM_BIGINT build).
+
+The checked-in `docs/*.wasm` predates the v1.4 API and is stale until
+CI rebuilds it (`web.yml`: build WASM, then run `web/test_node.mjs`,
+then deploy `docs/`). The page fails loudly on a core missing any
+required export, including the v1.4 particle symbols.
 
 Emscripten pthreads need SharedArrayBuffer, i.e. a cross-origin-isolated
 page (COOP/COEP headers) — GitHub Pages cannot set those, so
@@ -74,13 +93,14 @@ or the web live view can never light up (the fallback will engage).
   so page and worker can never drift apart.
 - **Worker**: LBM runs in a Blob-URL Web Worker with its own core instance.
   The mesh is recreated there from the sample kind/scale or the original
-  imported file bytes. Live sessions poll `aero_lbm_live_snapshot` every
-  50 ms and post changed snapshots; pause/cancel are messages to the
-  session (cancel falls back to terminate after a 4 s grace period).
-  Blocking fallback runs post progress throttled; cancel = terminate.
-  If workers are unavailable, it falls back to the main thread and says so.
-  A stale core (missing any required `aero_*` export, including the v1.3
-  live symbols) fails loudly at load instead of silently degrading.
+  imported file bytes. Live sessions poll `aero_lbm_live_snapshot2` every
+  50 ms and post changed snapshots (field + solid mask, transferred);
+  pause/cancel are messages to the session (cancel falls back to
+  terminate after a 4 s grace period). Blocking fallback runs post
+  progress throttled; cancel = terminate. If workers are unavailable, it
+  falls back to the main thread and says so. A stale core (missing any
+  required `aero_*` export, including the v1.3 live and v1.4 particle
+  symbols) fails loudly at load instead of silently degrading.
 - **Renderer**: raw WebGL2. Mesh with smooth normals and per-vertex colours
   (per-triangle Cp averaged onto vertices), colour modes Cp / surface
   pressure (p∞ + Cp·q) / surface speed (Bernoulli from Cp, labelled as
@@ -136,17 +156,27 @@ or the web live view can never light up (the fallback will engage).
 ## Verification
 
 `node web/test_node.mjs` — extracts the inline scripts, syntax-checks them,
-unit-tests the pure helpers (including v1.3 sampleBox/slice/vorticity/
-particle seeding against analytic values), tests core marshalling against
-a mock module (including live-session/advect layouts), and, when
-`docs/aerocore.js` is built, runs the real core (ISA, samples,
+unit-tests the pure helpers (including v1.3 sampleBox/slice/vorticity
+against analytic values), tests core marshalling against a mock module
+(including live-session/snapshot2/particle-system layouts and the BigInt
+seed), and, when `docs/aerocore.js` is built, runs the real core (ISA, samples,
 panel honest limits (|Cl| small on wing, Cp range, sphere Cp_min ≈ −1.29), LBM smoke (mu, finite force/diag/field), VLM (e ≤ 1), section, fly, and v1.1 direction sensitivity: effective wind toward/away/cross/down/far, VLM lift flip/refusal, core sweep series differing by direction, Level 1 V-squared/rho scaling). v1.3 gates: a core missing the live exports
 fails loudly (stale core); `aero_advect` is checked against independent
 analytic expectations (uniform field exact displacement, zero field no
 motion, outside-box stays, solid-body rotation orbit angle/radius); the
 live session is exercised on the pthread build (`docs/aerocore-mt.js`,
 required — missing MT build fails): snapshot step advances, snapshot
-field differs between steps, pause snapshots are byte-identical with the
-step frozen, resume runs to done, finish returns finite force/diag/Cp
-with drag +x. Exit 2 means page logic passed but the core was not built
-in that environment.
+field differs between steps, snapshot2 solid mask has solid cells for
+the sphere, pause snapshots are byte-identical with the step frozen,
+resume runs to done, finish returns finite force/diag/Cp with drag +x.
+v1.4 particle gates (guarded: a core build missing the particle exports
+skips them with a clear message — the checked-in wasm predates them and
+CI rebuilds before testing, so CI runs them for real): uniform-field
+trails straight along +x with segment spacing = u·dt and vertex speed =
+field speed; solid-block exclusion (zero positions/trail vertices in
+solid cells, flow still reaches downstream); same seed identical /
+different seed differs; dt=0 trails+positions unchanged; repeated
+random upstream respawns past 3 passes with trail breaks (no
+cross-domain segment); trail alpha exactly 1.0 everywhere (no fade).
+Exit 2 means page logic passed but the core was not built in that
+environment.

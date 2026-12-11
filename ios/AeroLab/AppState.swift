@@ -113,9 +113,9 @@ final class AppState: ObservableObject {
     private(set) var fieldCenter: Vec3 = .zero
     @Published var hasField: Bool = false
 
-    // Live CFD view (v1.3): snapshot-driven particles + slice plane.
+    // Live CFD view (v1.4): snapshot-driven flow lines + slice plane.
     // See LiveCFD.swift. liveActive = a core live session is running or
-    // paused; liveFinal = particles/slice show the finished snapshot.
+    // paused; liveFinal = lines/slice show the finished snapshot.
     @Published var liveActive: Bool = false
     @Published var livePaused: Bool = false
     @Published var liveFinal: Bool = false
@@ -129,7 +129,8 @@ final class AppState: ObservableObject {
     @Published var liveSliceMin: Double = 0
     @Published var liveSliceMax: Double = 0
     @Published var showLiveParticles: Bool = true
-    @Published var liveParticleCount: Double = 3000   // slider value, 500...8000
+    @Published var liveParticleCount: Double = 3000   // flow-line slider, 500...8000
+    @Published var liveTrailLength: Double = 28       // history points per line, 4...64
     @Published var liveTimeScale: Double = 0.1        // display dt scale, labelled in UI
     @Published var liveSliceEnabled: Bool = true
     @Published var liveSliceAxis: LiveSliceAxis = .xy
@@ -768,7 +769,7 @@ final class AppState: ObservableObject {
     }
 
     /// Level 3 via the live session API: the solver runs on a core-owned
-    /// thread, this app pulls snapshots at ~15 Hz for the particle/slice
+    /// thread, this app pulls snapshots at ~15 Hz for the flow-line/slice
     /// view and live readouts, and aero_lbm_live_finish collects the same
     /// final force/moment/diag/Cp the old blocking aero_lbm returned.
     /// All inputs are captured before the run starts, exactly as before,
@@ -828,7 +829,7 @@ final class AppState: ObservableObject {
         liveLift = 0
         liveDrag = 0
         liveMaxVelocity = 0
-        runStatus = "Running LBM CFD live (\(preset.label) \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2), \(steps) steps) — particles show the solver's own field…"
+        runStatus = "Running LBM CFD live (\(preset.label) \(preset.dims.0)×\(preset.dims.1)×\(preset.dims.2), \(steps) steps) — flow lines show the solver's own field…"
         let axes = windAxes(w)
         let windDir = w.length > 1e-9 ? w.unit : Vec3(x: 1, y: 0, z: 0)
         let windSpeed = w.length
@@ -871,17 +872,21 @@ final class AppState: ObservableObject {
             // block, so picture and numbers always describe one solver
             // state. The final snapshot is kept for the FINAL field.
             var field: [Float] = []
+            var solid: [UInt8] = []
             var lastInfo = LiveSnapshotInfo()
             var lastField: [Float] = []
+            var lastSolid: [UInt8] = []
             var lastPublishedSeq: Int? = nil
             while true {
-                guard let info = Core.lbmLiveSnapshot(id: sessionId,
-                                                      dims: dims,
-                                                      field: &field) else {
+                guard let info = Core.lbmLiveSnapshot2(id: sessionId,
+                                                       dims: dims,
+                                                       field: &field,
+                                                       solid: &solid) else {
                     break
                 }
                 lastInfo = info
                 lastField = field
+                lastSolid = solid
                 // Unchanged publish (e.g. while paused): the field on
                 // screen is already this exact snapshot; skip the
                 // republish and slice rebuild. Terminal states always
@@ -892,7 +897,9 @@ final class AppState: ObservableObject {
                 }
                 lastPublishedSeq = info.seq
                 let snapshotField = field
-                self.liveStore.publish(field: snapshotField, dims: dims,
+                let snapshotSolid = solid
+                self.liveStore.publish(field: snapshotField,
+                                       solid: snapshotSolid, dims: dims,
                                        box: box, info: info, isFinal: false,
                                        windDir: windDir, windSpeed: windSpeed)
                 DispatchQueue.main.async {
@@ -921,6 +928,7 @@ final class AppState: ObservableObject {
             let out = Core.lbmLiveFinish(id: sessionId, triangleCount: tc)
             let finalState = lastInfo.state
             let finalField = lastField
+            let finalSolid = lastSolid
             let finalInfo = lastInfo
             DispatchQueue.main.async {
                 self.isRunning = false
@@ -952,7 +960,7 @@ final class AppState: ObservableObject {
                                        wind: w, atm: atm, q: q,
                                        refArea: ra.value, refLength: rl.value)
                 r.solverLabel = "Level 3 — Lattice-Boltzmann D3Q19 CFD (\(preset.label) grid, live view)"
-                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. All airflow sources act spatially and interact in the flow field; placement rotation is applied to wind/source directions. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m centred on the mesh centroid; \(steps) steps. The live/final particle and slice views and the streamline field use the solver's downsampled snapshot grid (\(dims.0)×\(dims.1)×\(dims.2)); forces and Cp are the solver's full-grid outputs."
+                r.assumptions = "Weakly compressible Navier-Stokes via D3Q19 lattice-Boltzmann (BGK + Smagorinsky LES), immersed-boundary bounce-back on a Cartesian grid. Not RANS k-omega/SST. All airflow sources act spatially and interact in the flow field; placement rotation is applied to wind/source directions. Domain \(fmt(domain.x, 2))×\(fmt(domain.y, 2))×\(fmt(domain.z, 2)) m centred on the mesh centroid; \(steps) steps. The live/final flow-line and slice views and the streamline field use the solver's downsampled snapshot grid (\(dims.0)×\(dims.1)×\(dims.2)); forces and Cp are the solver's full-grid outputs."
                 r.coefficientProvenance = "Cl/Cd from LBM force projected on effective-wind axes; reference area: \(ra.provenance); reference length: \(rl.provenance)."
                 r.diagnostics = [
                     "Effective wind (\(fmt(w.x, 2)), \(fmt(w.y, 2)), \(fmt(w.z, 2))) m/s, |V| = \(fmt(speed, 2)) m/s",
@@ -990,14 +998,15 @@ final class AppState: ObservableObject {
                 self.rebuildVertexColors()
                 self.lineVersion += 1
                 self.progressFraction = 1
-                // Keep advecting through the FINAL snapshot, labelled as
+                // Keep flowing through the FINAL snapshot, labelled as
                 // such. If inputs changed mid-run the results are stale
                 // and the final field is not shown as current either.
                 if self.resultsStale {
                     self.clearLiveDisplay()
                     self.runStatus = "Level 3 complete, but inputs changed during the run — results are STALE."
                 } else {
-                    self.liveStore.publish(field: finalField, dims: dims,
+                    self.liveStore.publish(field: finalField,
+                                           solid: finalSolid, dims: dims,
                                            box: box, info: finalInfo,
                                            isFinal: true,
                                            windDir: windDir,

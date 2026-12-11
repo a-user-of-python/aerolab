@@ -2,7 +2,7 @@
 
 Native SwiftUI + Metal front end for the shared AeroLab C++ core
 (`../core`, C API in `../core/include/aerocore.h`). Bundle ID
-`com.user.aerolab`, version 1.3 (build 4), deployment target iOS 17,
+`com.user.aerolab`, version 1.4 (build 5), deployment target iOS 17,
 iPad-first with a compact layout on iPhone.
 
 ## Build
@@ -72,13 +72,19 @@ same axes (azimuth 0 = +X toward +Z, elevation toward +Y).
 - Level 1 basic equations, Level 2 panel method + VLM + lifting-line +
   NACA section + drag buildup, Level 3 lattice-Boltzmann D3Q19 CFD with
   grid presets. Level 3 runs as a live session: the viewport shows
-  particles advected through the solver's own snapshot field (pulled at
-  ~15 Hz, `aero_advect` RK2), a velocity-magnitude slice plane cut from
-  the same snapshot, and step/residual/lift/drag readouts from the same
-  publish. Pause freezes solver and particles together; cancel leaves a
-  clean state; after finish particles keep advecting through the FINAL
-  snapshot, labelled FINAL (steady-field advection, not a replay).
-  Particle count (500–8000) and the labelled display time scale are
+  thin flow lines only (1px, no dots) tracing particle paths through
+  the solver's own snapshot field (pulled at ~15 Hz with its solid
+  mask, `aero_lbm_live_snapshot2`; core particle system
+  `aero_particles_*`, so lines never enter the solid model), a
+  velocity-magnitude slice plane cut from the same snapshot, and
+  step/residual/lift/drag readouts from the same publish. Lines do
+  not fade; each makes 3 passes through the domain (random upstream
+  respawns between passes), then despawns and is replaced by a fresh
+  random particle. Pause freezes solver and lines together; cancel
+  leaves a clean state; after finish lines keep flowing through the
+  FINAL snapshot, labelled FINAL (steady-field advection, not a
+  replay). Flow-line count (500–8000), trail length (4–64 history
+  points per line) and the labelled display time scale are
   adjustable; directions and speed ratios are always the field's.
   Solvers run off the main thread.
 - Metal viewport with per-vertex Cp/velocity/pressure colour maps and

@@ -208,6 +208,11 @@ struct LbmSolver {
     // velocity and mean lattice density over the snapshot fluid cells.
     void snapshot_field(const int sdims[3], float* out,
                         double& max_vel, double& mean_density) const;
+    // Conservative solid mask at snapshot resolution: 1 if ANY solver cell
+    // in the snapshot cell's downsample block is solid, else 0. Static
+    // geometry (the voxelized body never moves), so a live session computes
+    // it once. Can thicken the body by up to one snapshot cell per side.
+    void snapshot_solid(const int sdims[3], unsigned char* out) const;
 };
 
 bool LbmSolver::setup(int h, int nx_, int ny_, int nz_,
@@ -671,6 +676,28 @@ void LbmSolver::snapshot_field(const int sdims[3], float* out,
     mean_density = fluid_cells ? rho_sum / fluid_cells : 0;
 }
 
+void LbmSolver::snapshot_solid(const int sdims[3], unsigned char* out) const {
+    const int n[3] = {nx, ny, nz};
+    for (int sz = 0; sz < sdims[2]; sz++)
+    for (int sy = 0; sy < sdims[1]; sy++)
+    for (int sx = 0; sx < sdims[0]; sx++) {
+        const int s[3] = {sx, sy, sz};
+        int lo[3], hi[3];  // solver-cell block [lo, hi) per axis
+        for (int a = 0; a < 3; a++) {
+            lo[a] = (int)((long long)s[a] * n[a] / sdims[a]);
+            hi[a] = (int)((long long)(s[a] + 1) * n[a] / sdims[a]);
+            if (hi[a] <= lo[a]) hi[a] = lo[a] + 1;  // sdims <= n, defensive
+            if (hi[a] > n[a]) hi[a] = n[a];
+        }
+        unsigned char v = 0;
+        for (int iz = lo[2]; iz < hi[2] && !v; iz++)
+        for (int iy = lo[1]; iy < hi[1] && !v; iy++)
+        for (int ix = lo[0]; ix < hi[0] && !v; ix++)
+            if (solid[idx(ix, iy, iz)]) v = 1;
+        out[((size_t)sz * sdims[1] + sy) * sdims[0] + sx] = v;
+    }
+}
+
 void LbmSolver::run() {
 #ifndef __EMSCRIPTEN__
 unsigned hw_threads = std::thread::hardware_concurrency();
@@ -824,6 +851,7 @@ struct LiveSession {
 
     std::mutex snap_mu;
     std::vector<float> buf[2];
+    std::vector<unsigned char> solid_mask;  // static geometry, set at start
     double info[2][10] = {};
     int front_idx = 0;         // guarded by snap_mu
     int back_idx = 0;          // publisher thread only (start, then worker)
@@ -923,6 +951,30 @@ std::shared_ptr<LiveSession> live_lookup(int id, bool erase = false) {
     return s;
 }
 
+// Shared snapshot copy for aero_lbm_live_snapshot / _snapshot2; solid_out
+// may be NULL (plain snapshot) and is otherwise the static mask.
+int live_snapshot_impl(int id, float* field_out, unsigned char* solid_out,
+                       double info[10]) {
+    auto session = live_lookup(id);
+    if (!session) { set_error("lbm live: bad session id"); return -1; }
+    std::lock_guard<std::mutex> lk(session->snap_mu);
+    int front = session->front_idx;
+    if (field_out)
+        std::memcpy(field_out, session->buf[front].data(),
+                    session->buf[front].size() * sizeof(float));
+    if (solid_out)
+        std::memcpy(solid_out, session->solid_mask.data(),
+                    session->solid_mask.size());
+    if (info) {
+        std::memcpy(info, session->info[front], sizeof session->info[front]);
+        // State is the current session state (e.g. paused while the frozen
+        // field is from the park publish); every other field is from the
+        // same publish as the field above.
+        info[7] = (double)session->state.load();
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" int aero_lbm(int h, int nx, int ny, int nz,
@@ -971,6 +1023,8 @@ extern "C" int aero_lbm_live_start(int h, int nx, int ny, int nz,
                           session->sdims[2] * 4;
     session->buf[0].assign(field_floats, 0.0f);
     session->buf[1].assign(field_floats, 0.0f);
+    session->solid_mask.assign(field_floats / 4, 0);
+    session->solver.snapshot_solid(session->sdims, session->solid_mask.data());
     LiveSession* raw = session.get();
     session->solver.between_steps = [raw] { return raw->between_steps(); };
     session->publish(0);  // step-0 initial condition, real solver state
@@ -998,21 +1052,12 @@ extern "C" int aero_lbm_live_dims(int id, int dims[3], double box[6]) {
 }
 
 extern "C" int aero_lbm_live_snapshot(int id, float* field_out, double info[10]) {
-    auto session = live_lookup(id);
-    if (!session) { set_error("lbm live: bad session id"); return -1; }
-    std::lock_guard<std::mutex> lk(session->snap_mu);
-    int front = session->front_idx;
-    if (field_out)
-        std::memcpy(field_out, session->buf[front].data(),
-                    session->buf[front].size() * sizeof(float));
-    if (info) {
-        std::memcpy(info, session->info[front], sizeof session->info[front]);
-        // State is the current session state (e.g. paused while the frozen
-        // field is from the park publish); every other field is from the
-        // same publish as the field above.
-        info[7] = (double)session->state.load();
-    }
-    return 0;
+    return live_snapshot_impl(id, field_out, nullptr, info);
+}
+
+extern "C" int aero_lbm_live_snapshot2(int id, float* field_out,
+                                       unsigned char* solid_out, double info[10]) {
+    return live_snapshot_impl(id, field_out, solid_out, info);
 }
 
 extern "C" int aero_lbm_live_pause(int id, int pause) {

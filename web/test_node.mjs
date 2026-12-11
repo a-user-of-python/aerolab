@@ -5,6 +5,10 @@
 // 3. If docs/aerocore.js exists (built by web/build_wasm.sh / CI), loads the
 //    REAL WASM core and runs physics smoke checks through the same wrapper
 //    the page uses. Exit code 2 = page logic OK but core not built here.
+//    v1.4 particle-system tests are guarded: a core build without the
+//    aero_particles_*/snapshot2 exports (the checked-in docs/*.wasm
+//    predates them) skips them with a clear message; CI rebuilds the
+//    WASM before running this suite, so there they run for real.
 import { readFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
@@ -58,7 +62,8 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
   check("sampleField outside -> null",
     Pure.sampleField(f, nx, ny, nz, [8, 4, 4], [0, 0, 0], [99, 0, 0]) === null);
 }
-// --- v1.3 pure helpers: sampleBox / slice / vorticity / seeding ---
+// --- v1.3 pure helpers: sampleBox / slice / vorticity ---
+// (particle seeding moved into the core in v1.4; tested below)
 {
   // Linear field u = x (node values), box [-1,1]^3, dims 9^3: trilinear
   // interpolation of a linear field is exact at any interior point.
@@ -88,27 +93,13 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
   }
   const w = Pure.vorticityMag(fr, dims, box, [0.1, -0.1, 0]);
   check("vorticity of solid rotation = 2*omega", w !== null && near(w, 4, 1e-5), `w=${w}`);
-  // Seeding: deterministic rng; wind +x seeds on upstream plane x=-0.92
-  // (box half-extent 1, plane at 92% ), all inside the box.
-  let seed = 12345;
-  const rng = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
-  const pts = Pure.seedParticles(500, box, [1, 0, 0], rng, 0);
-  let inside = true, upstream = true;
-  for (let i = 0; i < 500; i++) {
-    const [x, y, z] = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
-    if (x < -1 || x > 1 || y < -1 || y > 1 || z < -1 || z > 1) inside = false;
-    if (!near(x, -0.92, 1e-6)) upstream = false;
-  }
-  check("seedParticles inside box, upstream plane for +x wind", inside && upstream);
-  const pts2 = Pure.seedParticles(50, box, [-1, 0, 0], rng, 0);
-  check("seedParticles upstream flips with reversed wind",
-    near(pts2[0], 0.92, 1e-6), `x=${pts2[0]}`);
 }
 
 // --- mock-module marshalling test for wrapCore ---
 {
   const mem = new ArrayBuffer(1 << 20);
   let bump = 1024;
+  const mockCalls = {};
   const M = {
     HEAPU8: new Uint8Array(mem), HEAPF32: new Float32Array(mem),
     HEAPF64: new Float64Array(mem), HEAPU32: new Uint32Array(mem),
@@ -150,6 +141,30 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
         M.HEAPF64.set([0.25, -0.5], cp / 8);
         return 0;
       },
+      aero_lbm_live_snapshot2: (id, fp, sp, ip) => {
+        for (let i = 0; i < 16 * 8 * 8; i++) {
+          M.HEAPF32[fp / 4 + i * 4] = 10;
+          M.HEAPU8[sp + i] = i % 97 === 0 ? 1 : 0;
+        }
+        M.HEAPF64.set([120, 600, 1e-4, 5, 2, 0, 31, 0, 1.0, 9], ip / 8);
+        return 0;
+      },
+      aero_particles_create: (n, trail, seed) => {
+        mockCalls.create = [n, trail, seed]; return 5; },
+      aero_particles_step: (id, fp, sp, dp, bp, wp, dt, maxAge) => {
+        mockCalls.step = { id, dt, maxAge, solid0: M.HEAPU8[sp],
+          dims: Array.from(M.HEAPU32.subarray(dp / 4, dp / 4 + 3)),
+          box: Array.from(M.HEAPF64.subarray(bp / 8, bp / 8 + 6)),
+          wind: Array.from(M.HEAPF64.subarray(wp / 8, wp / 8 + 3)) };
+        return 0; },
+      aero_particles_trails: (id, vp, max) => {
+        mockCalls.trailsMax = max;
+        M.HEAPF32.set([0, 0, 0, 10, 1, 0.1, 0, 0, 10, 1,
+                        0.1, 0, 0, 10, 1, 0.2, 0, 0, 10, 1], vp / 4);
+        return 4; },
+      aero_particles_positions: (id, pp, max) => {
+        M.HEAPF32.set([0.2, 0, 0, 1, 2, 3], pp / 4); return 2; },
+      aero_particles_free: id => { mockCalls.freed = id; },
       aero_advect: (fp, dp, bp, pp, n, dt) => {
         // mock physics: uniform +x at 10 m/s (marshalling check only;
         // real-core analytic advect checks are below)
@@ -187,6 +202,32 @@ check("tri->vertex averaging", tv[0] === 3 && tv[1] === 4.5 && tv[3] === 6);
     [-4, -2, -2, 4, 2, 2], parts, 0.1);
   check("mock: advect marshalling (in-place update, moved count)",
     moved === 2 && near(parts[0], 1, 1e-6) && near(parts[3], 2, 1e-6));
+  // v1.4 snapshot2 + particle system marshalling
+  const snap2 = core.lbmLiveSnapshot2(id, 16 * 8 * 8 * 4, 16 * 8 * 8);
+  check("mock: liveSnapshot2 field+solid+info", snap2.rc === 0 &&
+    snap2.field[0] === 10 && snap2.solid.length === 16 * 8 * 8 &&
+    snap2.solid[0] === 1 && snap2.solid[1] === 0 && snap2.info[9] === 9);
+  const ps = core.makeParticles(2, 3, 0x123456789);
+  check("mock: particles create (u64 seed crosses as BigInt)",
+    ps.id === 5 && mockCalls.create[0] === 2 && mockCalls.create[1] === 3 &&
+    mockCalls.create[2] === 0x123456789n, `create=${mockCalls.create}`);
+  ps.setField(snap2.field, snap2.solid);
+  ps.step([16, 8, 8], [-4, -2, -2, 4, 2, 2], [1, 0, 0], 0.016, 30);
+  check("mock: particles step marshalling (dims/box/wind/dt/maxAge/solid)",
+    mockCalls.step.id === 5 && near(mockCalls.step.dt, 0.016, 1e-12) &&
+    mockCalls.step.maxAge === 30 && mockCalls.step.solid0 === 1 &&
+    mockCalls.step.dims.join() === "16,8,8" &&
+    mockCalls.step.box[0] === -4 && mockCalls.step.wind[0] === 1);
+  const tr = ps.trails();
+  check("mock: particles trails layout (x,y,z,speed,alpha; alpha=1)",
+    tr.count === 4 && mockCalls.trailsMax === 8 &&
+    near(tr.verts[5], 0.1, 1e-6) && tr.verts[3] === 10 &&
+    tr.verts[4] === 1 && tr.verts[19] === 1);
+  const pos = ps.positions();
+  check("mock: particles positions", pos.count === 2 &&
+    near(pos.pos[0], 0.2, 1e-6) && pos.pos[5] === 3);
+  ps.dispose();
+  check("mock: particles free on dispose", mockCalls.freed === 5);
 }
 
 // --- real WASM core, if built ---
@@ -219,6 +260,190 @@ console.log(failures ? `\n${failures} FAILURE(S)` : "\nPage-logic checks all pas
 const require = createRequire(import.meta.url);
 const createAeroCore = require(coreJs);
 const M = await createAeroCore();
+const core = wrapCore(M);
+// --- v1.4 core particle system (guarded: stale wasm skips loudly) ---
+{
+  const NEW_API = ["_aero_lbm_live_snapshot2", "_aero_particles_create",
+    "_aero_particles_step", "_aero_particles_trails",
+    "_aero_particles_positions", "_aero_particles_free"];
+  const missing = NEW_API.filter(sym => typeof M[sym] !== "function");
+  if (missing.length) {
+    console.log(`\nSKIP v1.4 particle-system tests: this core build is ` +
+      `missing ${missing.map(x => x.slice(1)).join(", ")}. The checked-in ` +
+      `docs/*.wasm predates the v1.4 API; CI rebuilds the WASM ` +
+      `(web/build_wasm.sh) before running this suite, where these ` +
+      `tests run against the real core.`);
+  } else {
+    console.log("\nReal core particle system (v1.4):");
+    const dims = [32, 16, 16], box = [-4, -2, -2, 4, 2, 2];
+    const nCells = dims[0] * dims[1] * dims[2];
+    const uniformField = u => {
+      const f = new Float32Array(nCells * 4);
+      for (let i = 0; i < nCells; i++) f[i * 4] = u;
+      return f;
+    };
+    const noSolid = new Uint8Array(nCells);
+    const cellOf = (x, y, z) => {
+      const ix = Math.min(dims[0] - 1, Math.max(0,
+        Math.floor((x - box[0]) / (box[3] - box[0]) * dims[0])));
+      const iy = Math.min(dims[1] - 1, Math.max(0,
+        Math.floor((y - box[1]) / (box[4] - box[1]) * dims[1])));
+      const iz = Math.min(dims[2] - 1, Math.max(0,
+        Math.floor((z - box[2]) / (box[5] - box[2]) * dims[2])));
+      return (iz * dims[1] + iy) * dims[0] + ix;
+    };
+    const runParticles = (seed, n, trail, field, solid, steps, dt) => {
+      const ps = core.makeParticles(n, trail, seed);
+      ps.setField(field, solid);
+      for (let s = 0; s < steps; s++)
+        ps.step(dims, box, [1, 0, 0], dt, 0);
+      return ps;
+    };
+    const median = a => { const b = [...a].sort((x, y) => x - y);
+      return b.length ? b[Math.floor(b.length / 2)] : NaN; };
+    // Uniform field u=10, dt=0.01: trails are straight lines along +x,
+    // segment spacing = u*dt = 0.1 m, vertex speed = 10, alpha = 1.
+    {
+      const ps = runParticles(123456789, 60, 28, uniformField(10),
+        noSolid, 80, 0.01);
+      const { count, verts } = ps.trails();
+      const v = new Float32Array(verts);
+      const pos = ps.positions();
+      let alphaOk = count > 0, straight = count > 0;
+      const dxs = [], speeds = [];
+      for (let i = 0; i + 1 < count; i += 2) {
+        const a = i * 5, b = (i + 1) * 5;
+        if (v[a + 4] !== 1 || v[b + 4] !== 1) alphaOk = false;
+        if (Math.abs(v[b + 1] - v[a + 1]) > 1e-5 ||
+            Math.abs(v[b + 2] - v[a + 2]) > 1e-5 ||
+            !(v[b] > v[a])) straight = false;
+        dxs.push(v[b] - v[a]); speeds.push(v[a + 3], v[b + 3]);
+      }
+      check("particles uniform: trail verts within cap, segments present",
+        count > 0 && count <= 60 * 27 * 2, `verts=${count}`);
+      check("particles uniform: alpha exactly 1.0 everywhere (no fade)",
+        alphaOk);
+      check("particles uniform: trails straight along +x", straight);
+      check("particles uniform: segment spacing = u*dt (median)",
+        near(median(dxs), 0.1, 0.025), `median dx=${median(dxs)}`);
+      check("particles uniform: vertex speed = field speed (median)",
+        near(median(speeds), 10, 2), `median speed=${median(speeds)}`);
+      let inside = pos.count === 60;
+      for (let i = 0; i < pos.count; i++) {
+        const [x, y, z] = [pos.pos[i * 3], pos.pos[i * 3 + 1], pos.pos[i * 3 + 2]];
+        if (x < box[0] || x > box[3] || y < box[1] || y > box[4] ||
+            z < box[2] || z > box[5]) inside = false;
+      }
+      check("particles uniform: positions inside domain box", inside,
+        `count=${pos.count}`);
+      ps.dispose();
+    }
+    // Solid block: no position or trail vertex inside a solid cell,
+    // even after many passes; flow still reaches downstream.
+    {
+      const solid = new Uint8Array(nCells);
+      const field = uniformField(10);
+      for (let z = 6; z < 10; z++) for (let y = 6; y < 10; y++)
+        for (let x = 14; x < 18; x++) {
+          const i = (z * dims[1] + y) * dims[0] + x;
+          solid[i] = 1; field[i * 4] = 0;
+        }
+      const ps = runParticles(987654321, 80, 28, field, solid, 300, 0.01);
+      const { count, verts } = ps.trails();
+      const v = new Float32Array(verts);
+      const pos = ps.positions();
+      let inSolid = 0, alphaOk = count > 0, downstream = 0;
+      for (let i = 0; i < count; i++) {
+        const [x, y, z] = [v[i * 5], v[i * 5 + 1], v[i * 5 + 2]];
+        if (solid[cellOf(x, y, z)]) inSolid++;
+        if (v[i * 5 + 4] !== 1) alphaOk = false;
+        if (x > 0.5) downstream++;
+      }
+      for (let i = 0; i < pos.count; i++)
+        if (solid[cellOf(pos.pos[i * 3], pos.pos[i * 3 + 1],
+            pos.pos[i * 3 + 2])]) inSolid++;
+      check("particles solid block: zero positions/trail verts in solid",
+        inSolid === 0 && count > 0, `inSolid=${inSolid} verts=${count}`);
+      check("particles solid block: alpha exactly 1.0, flow downstream",
+        alphaOk && downstream > 0, `downstreamVerts=${downstream}`);
+      ps.dispose();
+    }
+    // Seeds: same seed identical, different seed differs.
+    {
+      const grab = seed => {
+        const ps = runParticles(seed, 40, 16, uniformField(10),
+          noSolid, 50, 0.01);
+        const t = ps.trails();
+        const out = { verts: new Float32Array(t.verts),
+                      pos: ps.positions().pos };
+        ps.dispose();
+        return out;
+      };
+      const a = grab(424242), b = grab(424242), c = grab(424243);
+      const same = (x, y) => x.length === y.length &&
+        x.every((val, i) => val === y[i]);
+      check("particles seeds: same seed identical trails+positions",
+        same(a.verts, b.verts) && same(a.pos, b.pos),
+        `verts=${a.verts.length / 5}`);
+      let differs = a.pos.length !== c.pos.length;
+      if (!differs) for (let i = 0; i < a.pos.length; i++)
+        if (Math.abs(a.pos[i] - c.pos[i]) > 1e-6) { differs = true; break; }
+      check("particles seeds: different seed differs", differs);
+    }
+    // dt=0 is a no-op: trails and positions byte-identical.
+    {
+      const ps = runParticles(777, 30, 20, uniformField(10),
+        noSolid, 30, 0.01);
+      const t0 = new Float32Array(ps.trails().verts);
+      const p0 = ps.positions().pos;
+      for (let s = 0; s < 5; s++) ps.step(dims, box, [1, 0, 0], 0, 0);
+      const t1 = new Float32Array(ps.trails().verts);
+      const p1 = ps.positions().pos;
+      const same = (x, y) => x.length === y.length &&
+        x.every((val, i) => val === y[i]);
+      check("particles dt=0: trails+positions unchanged",
+        t0.length > 0 && same(t0, t1) && same(p0, p1));
+      ps.dispose();
+    }
+    // Passes: one particle in uniform flow respawns upstream at
+    // random (x jumps back, y/z change), the trail breaks at each
+    // respawn (no segment spans the domain), and the system keeps
+    // going past 3 passes (despawn + fresh replacement).
+    {
+      const ps = core.makeParticles(1, 28, 20261211);
+      ps.setField(uniformField(10), noSolid);
+      let prev = null, jumps = 0, lateralChange = false, inside = true;
+      for (let s = 0; s < 400; s++) {
+        ps.step(dims, box, [1, 0, 0], 0.01, 0);
+        const p = ps.positions().pos;
+        if (p[0] < box[0] || p[0] > box[3]) inside = false;
+        if (prev && prev[0] - p[0] > 1) {
+          jumps++;
+          if (Math.abs(p[1] - prev[1]) > 1e-4 ||
+              Math.abs(p[2] - prev[2]) > 1e-4) lateralChange = true;
+        }
+        prev = [p[0], p[1], p[2]];
+      }
+      const { count, verts } = ps.trails();
+      const v = new Float32Array(verts);
+      let maxSeg = 0, alphaOk = count > 0;
+      for (let i = 0; i + 1 < count; i += 2) {
+        const a = i * 5, b = (i + 1) * 5;
+        maxSeg = Math.max(maxSeg, Math.hypot(v[b] - v[a],
+          v[b + 1] - v[a + 1], v[b + 2] - v[a + 2]));
+        if (v[a + 4] !== 1 || v[b + 4] !== 1) alphaOk = false;
+      }
+      check("particles passes: repeated upstream respawns (>=3 jumps " +
+        "in ~5 crossing times, system does not die after 3 passes)",
+        jumps >= 3 && inside, `jumps=${jumps}`);
+      check("particles passes: respawn is random (lateral position " +
+        "changes), trail breaks (no cross-domain segment), alpha=1",
+        lateralChange && maxSeg <= 0.5 && alphaOk,
+        `maxSeg=${maxSeg.toFixed(3)}`);
+      ps.dispose();
+    }
+  }
+}
 // Loud failure on a stale core (same rule as the page): a wasm without
 // the v1.3 live symbols must fail here, not silently skip the live gates.
 for (const sym of ["_aero_lbm_live_start", "_aero_lbm_live_dims",
@@ -232,7 +457,6 @@ if (failures) {
   console.log(`\n${failures} FAILURE(S) — stale core, real-core checks aborted.`);
   process.exit(1);
 }
-const core = wrapCore(M);
 console.log("\nReal core:", core.version());
 const isa = core.isa(0);
 check("ISA sea level rho", near(isa[0], 1.225, 0.01), `rho=${isa[0]}`);
@@ -448,6 +672,19 @@ check("fly verdict sane", fly[0] >= 0 && fly[0] <= 5 && fly[2] > 5000,
         check("live: snapshot field differs between steps (real solver state)",
           !!b && b.info[0] > a.info[0] && maxDiff > 0 && b.info[9] > a.info[9],
           b ? `step ${a.info[0]}->${b.info[0]} maxDiff=${maxDiff.toExponential(2)}` : "no second snapshot");
+        if (typeof coreMt.module._aero_lbm_live_snapshot2 === "function") {
+          const nCells = d.dims[0] * d.dims[1] * d.dims[2];
+          const s2 = coreMt.lbmLiveSnapshot2(id, nFloats, nCells);
+          let solidCells = 0;
+          for (const byte of s2.solid) if (byte) solidCells++;
+          check("live: snapshot2 solid mask (sphere has solid cells)",
+            s2.rc === 0 && s2.solid.length === nCells && solidCells > 0 &&
+            s2.field.every(Number.isFinite),
+            `rc=${s2.rc} solid=${solidCells}/${nCells} step=${s2.info[0]}`);
+        } else {
+          console.log("SKIP live snapshot2 check: MT core build predates " +
+            "aero_lbm_live_snapshot2 (CI rebuilds before testing).");
+        }
         check("live: snapshot force finite",
           !!b && [b.info[3], b.info[4], b.info[5], b.info[6]].every(Number.isFinite),
           b ? `force=[${b.info.slice(3, 6).map(x => x.toFixed(1))}] maxV=${b.info[6].toFixed(1)}` : "");

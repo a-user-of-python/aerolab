@@ -1,22 +1,27 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Live CFD view (v1.3)
+// MARK: - Live CFD view (v1.4)
 //
 // While a Level 3 LBM run executes on the core's solver thread, the UI
 // pulls downsampled snapshots of the actual solver field at ~15 Hz
-// (aero_lbm_live_snapshot) and:
-//   * advects particles through the latest snapshot with aero_advect
-//     (RK2 + trilinear interpolation in the core), coloured by the local
-//     snapshot speed;
+// (aero_lbm_live_snapshot2, field + solid mask) and:
+//   * draws thin flow lines only: the core particle system
+//     (aero_particles_*) advects particles through the latest snapshot
+//     and returns each particle's recent path as line segments,
+//     coloured by speed. No dots or balls at the line ends. Lines do
+//     not fade; each line makes 3 passes through the domain (initial
+//     pass + 2 more random upstream respawns, the line breaking at
+//     each respawn), then despawns and is replaced by a fresh random
+//     particle. Particles cannot enter the solid model.
 //   * shows a velocity-magnitude slice plane cut from the same snapshot;
 //   * reads out step / residual / current lift & drag from the same
 //     publish (info[10]), so numbers and picture can never disagree.
-// Pause freezes the solver AND the particles. After finish, particles
-// keep advecting through the FINAL snapshot field, labelled FINAL —
+// Pause freezes the solver AND the lines exactly. After finish, lines
+// keep flowing through the FINAL snapshot field, labelled FINAL —
 // steady advection through real final data, never a fake loop playback.
-// Particle display time is scaled (labelled in the UI); directions and
-// speed ratios between particles are exactly the field's.
+// Display time is scaled (labelled in the UI); directions and speed
+// ratios between lines are exactly the field's.
 
 enum LiveSliceAxis: String, CaseIterable, Identifiable {
     case xy = "XY"
@@ -60,6 +65,7 @@ struct LiveSliceImage {
 final class LiveFieldStore {
     struct Frame {
         var field: [Float] = []
+        var solid: [UInt8] = []         // dims product bytes, 1 = solid
         var dims: (Int, Int, Int) = (0, 0, 0)
         var box: [Double] = []          // minx,miny,minz,maxx,maxy,maxz (m)
         var seq: Int = -1
@@ -81,12 +87,14 @@ final class LiveFieldStore {
     private var current: Frame? = nil
     private var sliceVersion: Int = 0
 
-    func publish(field: [Float], dims: (Int, Int, Int), box: [Double],
+    func publish(field: [Float], solid: [UInt8],
+                 dims: (Int, Int, Int), box: [Double],
                  info: LiveSnapshotInfo, isFinal: Bool,
                  windDir: Vec3, windSpeed: Double) {
         lock.lock()
         var f = current ?? Frame()
         f.field = field
+        f.solid = solid
         f.dims = dims
         f.box = box
         f.seq = info.seq
@@ -137,7 +145,7 @@ extension AppState {
     var liveHeadline: String {
         if liveActive {
             if liveCancelRequested { return "CANCELLING" }
-            return livePaused ? "PAUSED — solver and particles frozen" : "LIVE CFD"
+            return livePaused ? "PAUSED — solver and flow lines frozen" : "LIVE CFD"
         }
         if liveFinal { return "FINAL field" }
         return ""
@@ -147,7 +155,7 @@ extension AppState {
         guard liveActive, liveSessionId >= 0, !liveCancelRequested else { return }
         let target = !livePaused
         livePaused = target
-        // Freeze particles immediately, in the same instant as the core
+        // Freeze the lines immediately, in the same instant as the core
         // pause request, so motion visibly stops with the button press.
         liveStore.setPaused(target)
         // Core pause blocks until the solver parks between steps, so it
@@ -157,7 +165,7 @@ extension AppState {
             Core.lbmLivePause(id: sessionId, pause: target)
         }
         runStatus = target
-            ? "Paused at step \(liveStep) of \(liveStepsTotal). Field and particles are frozen."
+            ? "Paused at step \(liveStep) of \(liveStepsTotal). Field and flow lines are frozen."
             : "Resumed LBM CFD…"
     }
 
@@ -273,7 +281,7 @@ extension AppState {
 
 // MARK: - Live CFD views
 
-/// Gradient legend shared by the particle-speed and slice-speed scales.
+/// Gradient legend shared by the line-speed and slice-speed scales.
 /// Both use the same five-stop colour map as the model colouring.
 struct LiveSpeedLegend: View {
     var title: String
@@ -302,7 +310,7 @@ struct LiveSpeedLegend: View {
     }
 }
 
-/// Particle + slice controls and live readouts. Shown in the Solver
+/// Flow-line + slice controls and live readouts. Shown in the Solver
 /// panel for Level 3 and usable during a run, while paused, and on the
 /// final field. Natural proportions, Dynamic Type throughout.
 struct LiveCFDControls: View {
@@ -311,7 +319,7 @@ struct LiveCFDControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Live CFD view").font(.headline)
-            NoteText(text: "Particles are advected through the solver's own snapshot field (RK2 in the core), coloured by local snapshot speed, and reseeded upstream when they leave the domain, age out, or get stuck in near-zero flow. The slice plane is cut from the same snapshot. Nothing here is decorative animation.")
+            NoteText(text: "Each thin line is one particle's path through the solver's own snapshot field, coloured by speed — lines only, no dots. Lines do not fade. Each line makes 3 passes through the domain: after a pass it respawns at a random upstream spot (the line breaks there), and after the third pass it despawns and is replaced by a fresh random particle, so the flow never repeats exactly. Particles cannot enter the solid model. The slice plane is cut from the same snapshot. Nothing here is decorative animation.")
 
             if state.liveActive || state.liveFinal {
                 InfoRow(label: "State", value: state.liveHeadline)
@@ -326,35 +334,49 @@ struct LiveCFDControls: View {
                         value: "\(fmt(state.liveMaxVelocity, 1)) m/s")
             }
 
-            Toggle("Show particles", isOn: $state.showLiveParticles)
+            Toggle("Show flow lines", isOn: $state.showLiveParticles)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Particles")
+                    Text("Flow lines")
                     Spacer()
                     Text("\(Int(state.liveParticleCount))")
                         .font(.body.monospacedDigit())
                 }
                 Slider(value: $state.liveParticleCount,
                        in: 500...8000, step: 250)
-                    .accessibilityLabel("Particle count")
-                    .accessibilityValue("\(Int(state.liveParticleCount)) particles")
+                    .accessibilityLabel("Flow line count")
+                    .accessibilityValue("\(Int(state.liveParticleCount)) flow lines")
                     .disabled(!state.showLiveParticles)
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Particle time")
+                    Text("Trail length")
+                    Spacer()
+                    Text("\(Int(state.liveTrailLength)) points")
+                        .font(.body.monospacedDigit())
+                }
+                Slider(value: $state.liveTrailLength,
+                       in: 4...64, step: 1)
+                    .accessibilityLabel("Trail length")
+                    .accessibilityValue("\(Int(state.liveTrailLength)) history points per line")
+                    .disabled(!state.showLiveParticles)
+                NoteText(text: "History points kept per line: longer trails draw more of each particle's path through the field over time.")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Flow-line time")
                     Spacer()
                     Text("×\(fmt(state.liveTimeScale, 2))")
                         .font(.body.monospacedDigit())
                 }
                 Slider(value: $state.liveTimeScale, in: 0.01...1.0, step: 0.01)
-                    .accessibilityLabel("Particle display time scale")
+                    .accessibilityLabel("Flow-line display time scale")
                     .accessibilityValue("times \(fmt(state.liveTimeScale, 2))")
                     .disabled(!state.showLiveParticles)
-                NoteText(text: "Display time only, so the flow is watchable: at ×1 particles move at true field speed. Directions and speed ratios between particles are always the solver field's.")
+                NoteText(text: "Display time only, so the flow is watchable: at ×1 lines move at true field speed. Directions and speed ratios between lines are always the solver field's.")
             }
             if state.showLiveParticles && (state.liveActive || state.liveFinal) {
-                LiveSpeedLegend(title: "Particle colour",
+                LiveSpeedLegend(title: "Line colour",
                                 minValue: 0,
                                 maxValue: state.liveMaxVelocity)
             }
@@ -434,7 +456,7 @@ struct LiveRunBanner: View {
             Text("residual \(fmt(state.liveResidual, 4)) · lift \(fmt(state.liveLift, 2)) N · drag \(fmt(state.liveDrag, 2)) N · max speed \(fmt(state.liveMaxVelocity, 1)) m/s")
                 .font(.subheadline.monospacedDigit())
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Particles advected through the live solver snapshot · particle time ×\(fmt(state.liveTimeScale, 2)) (display scale; ratios are the field's)")
+            Text("Flow lines through the live solver snapshot · flow-line time ×\(fmt(state.liveTimeScale, 2)) (display scale; ratios are the field's)")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -462,7 +484,7 @@ struct LiveRunBanner: View {
     }
 }
 
-/// Viewport banner on the finished field. Particles keep advecting
+/// Viewport banner on the finished field. Lines keep flowing
 /// through the final snapshot — real steady-field advection, labelled
 /// FINAL, not a replay of the run.
 struct LiveFinalBanner: View {
@@ -478,7 +500,7 @@ struct LiveFinalBanner: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-            Text("Particles are advecting through the final solver snapshot (steady field, particle time ×\(fmt(state.liveTimeScale, 2))). This is the finished flow field, not a replay. Changing any input hides it as stale.")
+            Text("Flow lines are moving through the final solver snapshot (steady field, flow-line time ×\(fmt(state.liveTimeScale, 2))). This is the finished flow field, not a replay. Changing any input hides it as stale.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

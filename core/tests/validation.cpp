@@ -3,6 +3,7 @@
 // LBM cases are the slow part (tens of seconds on a 4-core host).
 #include "../include/aerocore.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -558,6 +559,38 @@ int main() {
             report(frozen, "live pause freezes step + snapshot",
                    fmt2("step=%.0f state=%.0f (1=paused), byte-identical",
                         info_b[0], info_b[7]));
+            // snapshot2: conservative solid mask. Cylinder axis is Y through
+            // the domain centre, so the centre snapshot cell must be solid,
+            // a corner cell fluid, and the mask a minority of cells; field
+            // and info must match the plain snapshot while paused.
+            {
+                size_t ncells = (size_t)dims[0] * dims[1] * dims[2];
+                std::vector<unsigned char> solid(ncells, 0xFF);
+                std::vector<float> field2(nf);
+                double info2[10] = {0};
+                int rc2 = aero_lbm_live_snapshot2(id, field2.data(), solid.data(), info2);
+                long solid_count = 0;
+                bool mask_binary = true;
+                for (unsigned char s : solid) {
+                    if (s > 1) mask_binary = false;
+                    solid_count += s;
+                }
+                size_t centre = ((size_t)(dims[2] / 2) * dims[1] + dims[1] / 2) *
+                                    dims[0] + dims[0] / 2;
+                bool ok = rc2 == 0 && mask_binary && solid[centre] == 1 &&
+                          solid[0] == 0 && solid_count > 0 &&
+                          solid_count < (long)ncells / 2 &&
+                          std::memcmp(field2.data(), field_b.data(),
+                                      nf * sizeof(float)) == 0 &&
+                          info2[0] == info_b[0] && info2[9] == info_b[9] &&
+                          aero_lbm_live_snapshot2(id, nullptr, nullptr, nullptr) == 0 &&
+                          aero_lbm_live_snapshot2(999999, nullptr, solid.data(),
+                                                  nullptr) == -1;
+                report(ok, "live snapshot2 solid mask (cylinder)",
+                       fmt3("solid cells=%.0f/%.0f centre=%.0f (1)", (double)solid_count,
+                            (double)ncells, (double)solid[centre]) +
+                       fmt(" corner=%.0f (0), field==snapshot", (double)solid[0]));
+            }
             double qA = 0.5 * 1.225 * 100 * 0.04;  // Cd=1 force scale, N
             bool phys = info_b[3] > 0.05 * qA && info_b[3] < 10 * qA &&
                         info_b[6] > 5 && info_b[6] < 30 &&
@@ -665,6 +698,443 @@ int main() {
                        fmt(" finish in %.2fs", secs));
             }
             aero_mesh_free(h);
+        }
+    }
+
+    // ---- Particle trails (v1.4): aero_particles_* + snapshot2 mask ----
+    // Expectations are analytic (uniform displacement, solid-body orbit,
+    // slab geometry, pass pattern) or geometric (never inside the mask),
+    // never derived from the code under test. Trails must not fade:
+    // alpha is exactly 1.0 on every vertex checked below.
+    {
+        auto make_field = [](const int dims[3], double u, double v, double w) {
+            std::vector<float> f((size_t)dims[0] * dims[1] * dims[2] * 4, 0);
+            for (size_t i = 0; i < (size_t)dims[0] * dims[1] * dims[2]; i++) {
+                f[i * 4 + 0] = (float)u; f[i * 4 + 1] = (float)v; f[i * 4 + 2] = (float)w;
+            }
+            return f;
+        };
+        // Uniform field: every trail segment is exactly u*dt (straight
+        // line, spacing |u|*dt), head displacement per step exact except
+        // on respawn steps, alpha 1, speed |u|. Query/cap semantics too.
+        {
+            int dims[3] = {8, 8, 8};
+            double box[6] = {0, 0, 0, 10, 10, 10};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0.2, -0.1);
+            const int NP = 20;
+            int id = aero_particles_create(NP, 32, 99);
+            std::vector<float> prev(NP * 3, 0), pos(NP * 3, 0);
+            long exact_steps = 0, transitions = 0;
+            for (int step = 0; step < 30; step++) {
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind, 0.05, 0);
+                aero_particles_positions(id, pos.data(), NP);
+                if (step > 0)
+                    for (int i = 0; i < NP; i++) {
+                        transitions++;
+                        if (near(pos[i*3] - prev[i*3], 0.05, 1e-5) &&
+                            near(pos[i*3+1] - prev[i*3+1], 0.01, 1e-5) &&
+                            near(pos[i*3+2] - prev[i*3+2], -0.005, 1e-5))
+                            exact_steps++;
+                    }
+                prev = pos;
+            }
+            int nv = aero_particles_trails(id, nullptr, 0);
+            std::vector<float> verts((size_t)std::max(nv, 0) * 5, 0);
+            int written = aero_particles_trails(id, verts.data(), nv);
+            double expect_speed = std::sqrt(1.0 + 0.04 + 0.01);
+            bool segs_ok = nv > 0 && nv % 2 == 0 && written == nv;
+            for (int i = 0; i + 1 < nv && segs_ok; i += 2) {
+                const float* a = &verts[(size_t)i * 5];
+                const float* b = &verts[(size_t)(i + 1) * 5];
+                segs_ok = near(b[0] - a[0], 0.05, 2e-5) &&
+                          near(b[1] - a[1], 0.01, 2e-5) &&
+                          near(b[2] - a[2], -0.005, 2e-5) &&
+                          a[4] == 1.0f && b[4] == 1.0f &&
+                          near(a[3], expect_speed, 1e-5) &&
+                          near(b[3], expect_speed, 1e-5);
+            }
+            float small[25];
+            bool caps_ok = aero_particles_trails(id, small, 5) == 4 &&
+                           aero_particles_positions(id, small, 3) == 3 &&
+                           aero_particles_positions(id, nullptr, 0) == NP;
+            report(segs_ok && caps_ok && exact_steps >= 0.9 * transitions,
+                   "particles uniform trail exact, alpha=1",
+                   fmt3("verts=%.0f exact head steps=%.0f/%.0f", (double)nv,
+                        (double)exact_steps, (double)transitions) +
+                   fmt(" speed=%.4f (|u|)", expect_speed));
+            aero_particles_free(id);
+        }
+        // Solid-body rotation u = omega x r (omega=1 about Z through the
+        // box centre): trail segment endpoints lie on a constant-radius
+        // circle and the angle advances by omega*dt per segment.
+        {
+            int dims[3] = {64, 64, 4};
+            double box[6] = {-1, -1, -0.25, 1, 1, 0.25};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field((size_t)64 * 64 * 4 * 4, 0);
+            for (int iz = 0; iz < 4; iz++)
+            for (int iy = 0; iy < 64; iy++)
+            for (int ix = 0; ix < 64; ix++) {
+                double x = -1 + (ix + 0.5) * 2.0 / 64;
+                double y = -1 + (iy + 0.5) * 2.0 / 64;
+                float* c = &field[((size_t)(iz * 64 + iy) * 64 + ix) * 4];
+                c[0] = (float)(-y); c[1] = (float)x; c[2] = 0;
+            }
+            int id = aero_particles_create(100, 32, 7);
+            for (int step = 0; step < 40; step++)
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind, 0.01, 0);
+            int nv = aero_particles_trails(id, nullptr, 0);
+            std::vector<float> verts((size_t)std::max(nv, 0) * 5, 0);
+            aero_particles_trails(id, verts.data(), nv);
+            long checked = 0, passed = 0;
+            double angle_err = 0;
+            for (int i = 0; i + 1 < nv; i += 2) {
+                const float* a = &verts[(size_t)i * 5];
+                const float* b = &verts[(size_t)(i + 1) * 5];
+                double ra = std::sqrt((double)a[0] * a[0] + (double)a[1] * a[1]);
+                double rb = std::sqrt((double)b[0] * b[0] + (double)b[1] * b[1]);
+                if (ra < 0.15 || ra > 0.92) continue;  // centre / face clamp
+                double cross = (double)a[0] * b[1] - (double)a[1] * b[0];
+                double dot = (double)a[0] * b[0] + (double)a[1] * b[1];
+                double dtheta = std::atan2(cross, dot);
+                checked++;
+                angle_err += std::fabs(dtheta - 0.01);
+                if (std::fabs(rb - ra) < 2e-3 && near(dtheta, 0.01, 2e-3) &&
+                    a[4] == 1.0f && b[4] == 1.0f)
+                    passed++;
+            }
+            report(checked > 1000 && passed >= 0.99 * checked,
+                   "particles rotation trail on circle",
+                   fmt3("segments checked=%.0f passed=%.0f mean |dtheta-0.01|=%.2g",
+                        (double)checked, (double)passed,
+                        checked ? angle_err / checked : 0));
+            aero_particles_free(id);
+        }
+        // Solid exclusion: uniform +x flow, solid sphere mask (field zero
+        // inside, as a snapshot publishes). Zero positions and zero trail
+        // vertices inside solid cells over 300 steps, yet particles get
+        // around the sphere to downstream and respawn upstream.
+        {
+            int dims[3] = {64, 32, 32};
+            double box[6] = {0, -0.5, -0.5, 2, 0.5, 0.5};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field((size_t)64 * 32 * 32 * 4, 0);
+            std::vector<unsigned char> solid((size_t)64 * 32 * 32, 0);
+            for (int iz = 0; iz < 32; iz++)
+            for (int iy = 0; iy < 32; iy++)
+            for (int ix = 0; ix < 64; ix++) {
+                double x = (ix + 0.5) * 2.0 / 64;
+                double y = -0.5 + (iy + 0.5) / 32;
+                double z = -0.5 + (iz + 0.5) / 32;
+                size_t i = ((size_t)iz * 32 + iy) * 64 + ix;
+                double r2 = (x - 1) * (x - 1) + y * y + z * z;
+                if (r2 < 0.25 * 0.25) solid[i] = 1; else field[i * 4] = 1.0f;
+            }
+            auto in_solid = [&](float px, float py, float pz) {
+                int ix = (int)(px / 2.0 * 64);
+                int iy = (int)((py + 0.5) * 32);
+                int iz = (int)((pz + 0.5) * 32);
+                if (ix < 0 || iy < 0 || iz < 0 || ix >= 64 || iy >= 32 || iz >= 32)
+                    return false;
+                return solid[((size_t)iz * 32 + iy) * 64 + ix] != 0;
+            };
+            const int NP = 500;
+            int id = aero_particles_create(NP, 16, 777);
+            std::vector<float> pos(NP * 3, 0), prev(NP * 3, 0), verts;
+            long pos_viol = 0, trail_viol = 0, downstream = 0, respawns = 0;
+            bool alpha_ok = true;
+            double max_x = 0;
+            for (int step = 0; step < 300; step++) {
+                aero_particles_step(id, field.data(), solid.data(), dims, box,
+                                    wind, 0.02, 0);
+                aero_particles_positions(id, pos.data(), NP);
+                for (int i = 0; i < NP; i++) {
+                    if (in_solid(pos[i*3], pos[i*3+1], pos[i*3+2])) pos_viol++;
+                    if (pos[i*3] > 1.4) downstream++;
+                    if (pos[i*3] > max_x) max_x = pos[i*3];
+                    if (step > 0 && pos[i*3] < prev[i*3] - 0.5) respawns++;
+                }
+                prev = pos;
+                if (step % 50 == 49) {
+                    int nv = aero_particles_trails(id, nullptr, 0);
+                    verts.assign((size_t)nv * 5, 0);
+                    aero_particles_trails(id, verts.data(), nv);
+                    for (int i = 0; i < nv; i++) {
+                        if (in_solid(verts[i*5], verts[i*5+1], verts[i*5+2]))
+                            trail_viol++;
+                        if (verts[i*5+4] != 1.0f) alpha_ok = false;
+                    }
+                }
+            }
+            report(pos_viol == 0 && trail_viol == 0 && alpha_ok &&
+                   downstream > 0 && max_x > 1.8 && respawns > 0,
+                   "particles never inside solid sphere",
+                   fmt3("pos viol=%.0f trail viol=%.0f downstream obs=%.0f",
+                        (double)pos_viol, (double)trail_viol, (double)downstream) +
+                   fmt2(" max_x=%.2f respawns=%.0f", max_x, (double)respawns));
+            aero_particles_free(id);
+            // Documented opposite: solid == NULL means no exclusion, so
+            // particles follow the field through the sphere region.
+            std::vector<float> open_field = make_field(dims, 1.0, 0, 0);
+            id = aero_particles_create(200, 8, 778);
+            long inside_obs = 0;
+            for (int step = 0; step < 100; step++) {
+                aero_particles_step(id, open_field.data(), nullptr, dims, box,
+                                    wind, 0.02, 0);
+                if (step < 50) continue;  // initial volume spawns have moved on
+                aero_particles_positions(id, pos.data(), 200);
+                for (int i = 0; i < 200; i++) {
+                    double dx = pos[i*3] - 1, dy = pos[i*3+1], dz = pos[i*3+2];
+                    if (dx * dx + dy * dy + dz * dz < 0.2 * 0.2) inside_obs++;
+                }
+            }
+            report(inside_obs > 0, "particles solid=NULL: no exclusion",
+                   fmt("obs inside sphere region=%.0f (>0)", (double)inside_obs));
+            aero_particles_free(id);
+        }
+        // Spawn randomness: seed determines the set, different seeds
+        // differ, spawns cover the cross-section and are not on a grid.
+        {
+            int dims[3] = {8, 8, 8};
+            double box[6] = {0, -1, -1, 2, 1, 1};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0, 0);
+            const int NP = 1000;
+            auto spawn_set = [&](unsigned long long seed) {
+                int id = aero_particles_create(NP, 4, seed);
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind,
+                                    0.0001, 0);
+                std::vector<float> p(NP * 3, 0);
+                aero_particles_positions(id, p.data(), NP);
+                aero_particles_free(id);
+                return p;
+            };
+            std::vector<float> a = spawn_set(12345), a2 = spawn_set(12345),
+                               b = spawn_set(67890);
+            bool same_seed = std::memcmp(a.data(), a2.data(),
+                                         NP * 3 * sizeof(float)) == 0;
+            double mean_abs_dy = 0, mean_y = 0, mean_z = 0;
+            for (int i = 0; i < NP; i++) {
+                mean_abs_dy += std::fabs(a[i*3+1] - b[i*3+1]);
+                mean_y += a[i*3+1]; mean_z += a[i*3+2];
+            }
+            mean_abs_dy /= NP; mean_y /= NP; mean_z /= NP;
+            double var_y = 0, var_z = 0;
+            std::vector<float> ys(NP);
+            for (int i = 0; i < NP; i++) {
+                var_y += (a[i*3+1] - mean_y) * (a[i*3+1] - mean_y);
+                var_z += (a[i*3+2] - mean_z) * (a[i*3+2] - mean_z);
+                ys[i] = a[i*3+1];
+            }
+            var_y /= NP; var_z /= NP;  // uniform on [-1,1]: variance 1/3
+            std::sort(ys.begin(), ys.end());
+            long distinct_y = 1;
+            for (int i = 1; i < NP; i++) if (ys[i] - ys[i-1] > 1e-7f) distinct_y++;
+            report(same_seed && mean_abs_dy > 0.1 && var_y > 0.15 && var_z > 0.15 &&
+                   distinct_y > 950,
+                   "particles spawn random, seed-determined",
+                   fmt2("same-seed identical, mean|dy| seeds=%.2f var_y=%.2f",
+                        mean_abs_dy, var_y) +
+                   fmt2(" var_z=%.2f (1/3) distinct_y=%.0f/1000", var_z,
+                        (double)distinct_y));
+        }
+        // Upstream slab follows wind_dir: wind -X (non-unit) respawns in
+        // the 3%-8% slab at the +X side, random across the cross-section.
+        // Run is short enough that no particle completes 3 passes, so
+        // every respawn observed is a pass respawn into the slab.
+        {
+            int dims[3] = {16, 16, 16};
+            double box[6] = {0, 0, 0, 1, 1, 1};
+            double wind[3] = {-2, 0, 0};
+            std::vector<float> field = make_field(dims, -1.0, 0, 0);
+            const int NP = 50;
+            int id = aero_particles_create(NP, 8, 4242);
+            std::vector<float> pos(NP * 3, 0), prev(NP * 3, 0);
+            long respawns = 0;
+            bool slab_ok = true;
+            double mean_y = 0;
+            std::vector<float> respawn_y;
+            for (int step = 0; step < 60; step++) {
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind,
+                                    0.02, 0);
+                aero_particles_positions(id, pos.data(), NP);
+                if (step > 0)
+                    for (int i = 0; i < NP; i++)
+                        if (pos[i*3] > prev[i*3] + 0.2) {
+                            respawns++;
+                            if (pos[i*3] < 0.92 - 1e-6 || pos[i*3] > 0.97 + 1e-6)
+                                slab_ok = false;
+                            respawn_y.push_back(pos[i*3+1]);
+                            mean_y += pos[i*3+1];
+                        }
+                prev = pos;
+            }
+            double var_y = 0;
+            if (respawns > 0) {
+                mean_y /= respawns;
+                for (float y : respawn_y) var_y += (y - mean_y) * (y - mean_y);
+                var_y /= respawns;  // uniform on [0,1]: variance 1/12
+            }
+            report(respawns >= 50 && slab_ok && var_y > 0.01,
+                   "particles respawn slab follows wind -X",
+                   fmt2("respawns=%.0f all x in [0.92,0.97] var_y=%.3f (1/12)",
+                        (double)respawns, var_y));
+            aero_particles_free(id);
+        }
+        // Pause: dt=0 is a strict no-op (byte-identical trails/positions,
+        // and unspawned particles stay unspawned).
+        {
+            int dims[3] = {8, 8, 8};
+            double box[6] = {0, 0, 0, 1, 1, 1};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0, 0);
+            int id = aero_particles_create(50, 16, 31);
+            float p0[3] = {-1, -1, -1};
+            aero_particles_step(id, field.data(), nullptr, dims, box, wind, 0, 0);
+            bool unspawned = aero_particles_trails(id, nullptr, 0) == 0 &&
+                             aero_particles_positions(id, p0, 1) == 1 &&
+                             p0[0] == 0 && p0[1] == 0 && p0[2] == 0;
+            for (int step = 0; step < 5; step++)
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind,
+                                    0.02, 0);
+            int nv = aero_particles_trails(id, nullptr, 0);
+            std::vector<float> verts_a((size_t)nv * 5), verts_b((size_t)nv * 5);
+            std::vector<float> pos_a(50 * 3), pos_b(50 * 3);
+            aero_particles_trails(id, verts_a.data(), nv);
+            aero_particles_positions(id, pos_a.data(), 50);
+            for (int i = 0; i < 3; i++)
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind, 0, 0);
+            int nv2 = aero_particles_trails(id, verts_b.data(), nv);
+            aero_particles_positions(id, pos_b.data(), 50);
+            bool frozen = nv > 0 && nv2 == nv &&
+                          std::memcmp(verts_a.data(), verts_b.data(),
+                                      (size_t)nv * 5 * sizeof(float)) == 0 &&
+                          std::memcmp(pos_a.data(), pos_b.data(),
+                                      50 * 3 * sizeof(float)) == 0;
+            report(unspawned && frozen, "particles dt=0 pause byte-identical",
+                   fmt("verts=%.0f frozen across paused steps", (double)nv));
+            aero_particles_free(id);
+        }
+        // Respawn trail break under a tiny max_age: no segment longer
+        // than one step of travel (no cross-domain streak), ever.
+        {
+            int dims[3] = {16, 8, 8};
+            double box[6] = {0, 0, 0, 2, 1, 1};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0, 0);
+            const int NP = 100;
+            int id = aero_particles_create(NP, 16, 5150);
+            std::vector<float> pos(NP * 3, 0), prev(NP * 3, 0), verts;
+            double max_seg = 0;
+            long jumps = 0;
+            bool in_box = true;
+            for (int step = 0; step < 60; step++) {
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind,
+                                    0.02, 0.05);
+                aero_particles_positions(id, pos.data(), NP);
+                for (int i = 0; i < NP; i++) {
+                    if (pos[i*3] < 0 || pos[i*3] > 2 || pos[i*3+1] < 0 ||
+                        pos[i*3+1] > 1 || pos[i*3+2] < 0 || pos[i*3+2] > 1)
+                        in_box = false;
+                    if (step > 0) {
+                        double dx = pos[i*3] - prev[i*3];
+                        double dy = pos[i*3+1] - prev[i*3+1];
+                        double dz = pos[i*3+2] - prev[i*3+2];
+                        if (dx * dx + dy * dy + dz * dz > 0.01) jumps++;
+                    }
+                }
+                prev = pos;
+                int nv = aero_particles_trails(id, nullptr, 0);
+                verts.assign((size_t)nv * 5, 0);
+                aero_particles_trails(id, verts.data(), nv);
+                for (int i = 0; i + 1 < nv; i += 2) {
+                    const float* a = &verts[(size_t)i * 5];
+                    const float* b = &verts[(size_t)(i + 1) * 5];
+                    double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+                    max_seg = std::max(max_seg, std::sqrt(dx*dx + dy*dy + dz*dz));
+                }
+            }
+            report(in_box && jumps > 0 && max_seg <= 0.021,
+                   "particles max_age respawn: no streak",
+                   fmt2("max segment=%.4f (u*dt=0.02) respawn jumps=%.0f",
+                        max_seg, (double)jumps));
+            aero_particles_free(id);
+        }
+        // Pass counting: 3 passes per life. Single particle, uniform +X,
+        // no age limit. Respawn pattern must be upstream-slab, slab,
+        // volume replacement (despawn after the 3rd exit), then slab,
+        // slab, volume again -- passes reset on replacement. A volume
+        // spawn could in principle land inside the slab range (5% of the
+        // volume) and be indistinguishable; the fixed seed's volume
+        // spawns land outside it. Trail is empty at every respawn step
+        // (single spawn point: no connecting segment).
+        {
+            int dims[3] = {16, 16, 16};
+            double box[6] = {0, 0, 0, 1, 1, 1};
+            double wind[3] = {1, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0, 0);
+            int id = aero_particles_create(1, 16, 2026);
+            float prev[3] = {0, 0, 0};
+            std::vector<float> spawn_x;
+            std::vector<std::vector<float>> spawns;
+            bool trail_breaks = true;
+            for (int step = 0; step < 2000 && spawn_x.size() < 6; step++) {
+                aero_particles_step(id, field.data(), nullptr, dims, box, wind,
+                                    0.01, 0);
+                float p[3];
+                aero_particles_positions(id, p, 1);
+                if (step > 0 && p[0] < prev[0] - 0.2) {
+                    spawn_x.push_back(p[0]);
+                    spawns.push_back({p[0], p[1], p[2]});
+                    if (aero_particles_trails(id, nullptr, 0) != 0)
+                        trail_breaks = false;
+                }
+                prev[0] = p[0]; prev[1] = p[1]; prev[2] = p[2];
+            }
+            auto in_slab = [](float x) { return x >= 0.03f - 1e-6f && x <= 0.08f + 1e-6f; };
+            bool pattern = spawn_x.size() == 6 && in_slab(spawn_x[0]) &&
+                           in_slab(spawn_x[1]) && !in_slab(spawn_x[2]) &&
+                           in_slab(spawn_x[3]) && in_slab(spawn_x[4]) &&
+                           !in_slab(spawn_x[5]);
+            bool replacement_differs = spawn_x.size() == 6 &&
+                std::fabs(spawns[2][1] - spawns[1][1]) +
+                std::fabs(spawns[2][2] - spawns[1][2]) > 1e-3;
+            std::string xs;
+            for (float x : spawn_x) xs += fmt(" %.3f", x);
+            report(pattern && trail_breaks && replacement_differs,
+                   "particles 3 passes then despawn/replace",
+                   "respawn x:" + xs + " (slab,slab,volume x2)");
+            aero_particles_free(id);
+        }
+        // Bad inputs rejected; NULL/zero wind_dir means +X (accepted).
+        {
+            int dims[3] = {8, 8, 8};
+            double box[6] = {0, 0, 0, 1, 1, 1};
+            double zero_wind[3] = {0, 0, 0};
+            std::vector<float> field = make_field(dims, 1.0, 0, 0);
+            int id = aero_particles_create(10, 8, 1);
+            bool ok = aero_particles_create(0, 8, 1) == -1 &&
+                      aero_particles_create(20001, 8, 1) == -1 &&
+                      aero_particles_create(10, 1, 1) == -1 &&
+                      aero_particles_create(10, 129, 1) == -1 &&
+                      aero_particles_step(999999, field.data(), nullptr, dims,
+                                          box, zero_wind, 0.01, 0) == -1 &&
+                      aero_particles_step(id, nullptr, nullptr, dims, box,
+                                          zero_wind, 0.01, 0) == -1 &&
+                      aero_particles_step(id, field.data(), nullptr, dims, box,
+                                          zero_wind, -0.01, 0) == -1 &&
+                      aero_particles_trails(999999, nullptr, 0) == -1 &&
+                      aero_particles_trails(id, nullptr, -1) == -1 &&
+                      aero_particles_positions(999999, nullptr, 0) == -1 &&
+                      aero_particles_step(id, field.data(), nullptr, dims, box,
+                                          zero_wind, 0.01, 0) == 0 &&
+                      aero_particles_step(id, field.data(), nullptr, dims, box,
+                                          nullptr, 0.01, 0) == 0;
+            aero_particles_free(999999);  // no-op, must not crash
+            aero_particles_free(id);
+            report(ok, "particles bad inputs rejected",
+                   "rc=-1 bad n/trail/id/field/dt; zero/NULL wind ok");
         }
     }
 

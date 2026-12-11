@@ -44,12 +44,17 @@ if [ "${#SRCS[@]}" -eq 0 ]; then
 fi
 echo "core sources: ${SRCS[*]}"
 
+# One export list shared by BOTH builds (single-thread + pthread):
+# v1.4 adds aero_lbm_live_snapshot2 (snapshot + solid mask) and the
+# core particle system (aero_particles_*) behind the live trail lines.
 EXPORTS='["_aero_version","_aero_last_error","_aero_isa","_aero_basic",
 "_aero_mesh_load","_aero_mesh_sample","_aero_mesh_free","_aero_mesh_vertex_count",
 "_aero_mesh_triangle_count","_aero_mesh_copy","_aero_mesh_stats","_aero_panel",
 "_aero_vlm","_aero_effective_wind","_aero_wind_angles","_aero_vlm_wind","_aero_sweep","_aero_lifting_line","_aero_section","_aero_drag_buildup","_aero_lbm",
 "_aero_lbm_live_start","_aero_lbm_live_dims","_aero_lbm_live_snapshot",
 "_aero_lbm_live_pause","_aero_lbm_live_cancel","_aero_lbm_live_finish",
+"_aero_lbm_live_snapshot2","_aero_particles_create","_aero_particles_step",
+"_aero_particles_trails","_aero_particles_positions","_aero_particles_free",
 "_aero_advect","_aero_rigid_step","_aero_fly","_malloc","_free"]'
 EXPORTS="$(echo "$EXPORTS" | tr -d '\n ')"
 

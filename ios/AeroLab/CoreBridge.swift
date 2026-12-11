@@ -311,16 +311,18 @@ extension Core {
     }
 }
 
-// MARK: - Live LBM session (v1.3: watch the CFD actually run)
+// MARK: - Live LBM session (v1.4: watch the CFD actually run)
 //
 // Pinned core API (aerocore.h): the solver runs on a core-owned thread and
 // publishes downsampled snapshots (each dim <= 64, u/v/w/p floats, layout
-// ((z*ny)+y)*nx+x, object frame, m/s + Pa gauge). The UI pulls snapshots
-// at ~15 Hz and advects particles through the latest one with aero_advect.
-// Every visual element derives from these snapshot fields; nothing is
-// decorative animation.
+// ((z*ny)+y)*nx+x, object frame, m/s + Pa gauge) plus a conservative
+// solid mask. The UI pulls snapshots at ~15 Hz; the core particle system
+// (aero_particles_*) advects particles through the latest snapshot and
+// returns their trails as line-segment vertices. Particles and trail
+// vertices never enter solid cells. Every visual element derives from
+// these snapshot fields; nothing is decorative animation.
 
-/// info[10] from aero_lbm_live_snapshot, decoded.
+/// info[10] from aero_lbm_live_snapshot2, decoded.
 struct LiveSnapshotInfo {
     var step: Int = 0
     var stepsTotal: Int = 0
@@ -371,18 +373,27 @@ extension Core {
     }
 
     /// Copy the latest published snapshot into `field` (resized to
-    /// dims product * 4). Thread-safe in the core (double buffer); never
-    /// blocks the solver beyond a pointer swap. Before the first publish
-    /// the field is all zeros and step is 0. Returns nil on a bad id.
-    static func lbmLiveSnapshot(id: Int32, dims: (Int, Int, Int),
-                                field: inout [Float]) -> LiveSnapshotInfo? {
-        let count = dims.0 * dims.1 * dims.2 * 4
-        if field.count != count {
-            field = [Float](repeating: 0, count: count)
+    /// dims product * 4) and the conservative solid mask into `solid`
+    /// (resized to dims product bytes, 1 = solid). Thread-safe in the
+    /// core (double buffer); never blocks the solver beyond a pointer
+    /// swap. Before the first publish the field is all zeros and step
+    /// is 0. Returns nil on a bad id.
+    static func lbmLiveSnapshot2(id: Int32, dims: (Int, Int, Int),
+                                 field: inout [Float],
+                                 solid: inout [UInt8]) -> LiveSnapshotInfo? {
+        let cells = dims.0 * dims.1 * dims.2
+        if field.count != cells * 4 {
+            field = [Float](repeating: 0, count: cells * 4)
+        }
+        if solid.count != cells {
+            solid = [UInt8](repeating: 0, count: cells)
         }
         var info = [Double](repeating: 0, count: 10)
-        let rc = field.withUnsafeMutableBufferPointer { buf in
-            aero_lbm_live_snapshot(id, buf.baseAddress, &info)
+        let rc = field.withUnsafeMutableBufferPointer { fieldBuf in
+            solid.withUnsafeMutableBufferPointer { solidBuf in
+                aero_lbm_live_snapshot2(id, fieldBuf.baseAddress,
+                                        solidBuf.baseAddress, &info)
+            }
         }
         guard rc == 0 else { return nil }
         var s = LiveSnapshotInfo()
@@ -424,26 +435,81 @@ extension Core {
             diag: diag, cp: cp)
     }
 
-    /// Advect particles through a snapshot field: RK2 (midpoint) with
-    /// trilinear interpolation in the core. `particles` is n*3 floats
-    /// (xyz, object frame, metres), updated in place. `dt` is seconds,
-    /// display-scaled by the caller; the field itself is real m/s, so
-    /// direction and speed ratios between particles are the field's.
-    /// Particles outside the box or in near-zero velocity stay put.
-    /// Returns the count moved.
+    // MARK: Core particle trails (v1.4)
+    //
+    // The core owns seeding, advection, solid avoidance, respawn and
+    // trail history. Each particle makes 3 passes through the domain
+    // (initial pass + 2 more upstream respawns, trail breaking at each
+    // respawn), then despawns and is replaced by a fresh random
+    // particle. Trail alpha is a constant 1.0: lines do not fade.
+
+    /// Create a particle system: `count` particles, each keeping up to
+    /// `trailLength` history points. Returns an id >= 0 or -1.
+    static func particlesCreate(count: Int, trailLength: Int,
+                                seed: UInt64) -> Int32 {
+        guard count > 0, trailLength > 0 else { return -1 }
+        return aero_particles_create(Int32(count), Int32(trailLength), seed)
+    }
+
+    /// Advance every particle through a snapshot field by `dt`
+    /// display-scaled seconds (the field itself is real m/s, so
+    /// direction and speed ratios between particles are the field's).
+    /// `solid` is the snapshot solid mask (dims product bytes,
+    /// 1 = solid); a missing/mismatched mask is passed as NULL.
+    /// `windDir` is the captured effective-wind direction (body frame),
+    /// used for random upstream respawn. dt = 0 is a no-op in the core:
+    /// trails stay byte-identical, which is how pause freezes exactly.
     @discardableResult
-    static func advect(field: [Float], dims: (Int, Int, Int), box: [Double],
-                       particles: inout [Float], dt: Double) -> Int {
-        let n = particles.count / 3
-        guard n > 0, dt > 0, box.count == 6,
-              field.count >= dims.0 * dims.1 * dims.2 * 4 else { return 0 }
+    static func particlesStep(id: Int32, field: [Float],
+                              solid: [UInt8], dims: (Int, Int, Int),
+                              box: [Double], windDir: Vec3,
+                              dt: Double, maxAge: Double) -> Int32 {
+        let cells = dims.0 * dims.1 * dims.2
+        guard id >= 0, cells > 0, box.count == 6,
+              field.count >= cells * 4 else { return -1 }
         let dimsArr: [Int32] = [Int32(dims.0), Int32(dims.1), Int32(dims.2)]
-        let moved = field.withUnsafeBufferPointer { f in
-            particles.withUnsafeMutableBufferPointer { p in
-                aero_advect(f.baseAddress, dimsArr, box,
-                            p.baseAddress, Int32(n), dt)
+        let windArr: [Double] = [windDir.x, windDir.y, windDir.z]
+        return field.withUnsafeBufferPointer { fieldBuf in
+            solid.withUnsafeBufferPointer { solidBuf in
+                aero_particles_step(
+                    id, fieldBuf.baseAddress,
+                    solid.count == cells ? solidBuf.baseAddress : nil,
+                    dimsArr, box, windArr, dt, maxAge)
             }
         }
-        return Int(moved)
+    }
+
+    /// Copy trail line-segment vertices into `verts` (5 floats per
+    /// vertex: x, y, z, speed m/s, alpha; segment pairs; alpha is a
+    /// constant 1.0 — lines do not fade). `verts` must already hold at
+    /// least maxVerts * 5 floats. Returns the vertex count written,
+    /// clamped to 0...maxVerts.
+    static func particlesTrails(id: Int32, into verts: inout [Float],
+                                maxVerts: Int) -> Int {
+        guard id >= 0, maxVerts > 0, verts.count >= maxVerts * 5 else {
+            return 0
+        }
+        let written = verts.withUnsafeMutableBufferPointer { buf in
+            aero_particles_trails(id, buf.baseAddress, Int32(maxVerts))
+        }
+        return min(max(Int(written), 0), maxVerts)
+    }
+
+    /// Copy current particle positions (xyz per particle, body-frame
+    /// metres) into `pos`, which must hold at least maxCount * 3
+    /// floats. Returns the particle count written.
+    static func particlesPositions(id: Int32, into pos: inout [Float],
+                                   maxCount: Int) -> Int {
+        guard id >= 0, maxCount > 0, pos.count >= maxCount * 3 else {
+            return 0
+        }
+        let written = pos.withUnsafeMutableBufferPointer { buf in
+            aero_particles_positions(id, buf.baseAddress, Int32(maxCount))
+        }
+        return min(max(Int(written), 0), maxCount)
+    }
+
+    static func particlesFree(id: Int32) {
+        if id >= 0 { aero_particles_free(id) }
     }
 }
