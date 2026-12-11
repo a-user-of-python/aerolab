@@ -20,6 +20,6 @@ Every result is labelled with its solver and assumptions. Validation against
 theory/reference cases lives in `core/tests/` and `VALIDATION.md`.
 
 ## Status
-v1.0 in development. CI green is not device verification; the iPad is the final judge.
+v1.0 shipped: IPA via CI, website live at https://a-user-of-python.github.io/aerolab/ . CI green is not device verification; the iPad is the final judge.
 
 License: all rights reserved, viewing only (see LICENSE).
