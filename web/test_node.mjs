@@ -136,8 +136,11 @@ for (const kind of ["wing", "aircraft", "sphere", "cylinder", "cube", "airfoil"]
           Math.abs(cl) < 0.05, `Cl=${cl.toFixed(4)} Cd=${cd.toFixed(4)} lift=${ld2.lift.toFixed(1)}N`);
         check("panel Cp finite", r.cp.every(Number.isFinite));
         const cpMin = Math.min(...r.cp), cpMax = Math.max(...r.cp);
+        // Dense exact solve (1848 panels, residual ~1e-14) resolves the
+        // leading-edge suction peak Cp~-3.17; the v1.0 GMRES path was
+        // under-converged and smoothed it to -1.46.
         check("panel wing Cp range sane (suction present, stagnation Cp<=~1)",
-          cpMin < -0.5 && cpMin > -2.5 && cpMax > 0.8 && cpMax <= 1.05,
+          cpMin < -0.5 && cpMin > -4.0 && cpMax > 0.8 && cpMax <= 1.05,
           `Cp=[${cpMin.toFixed(3)}, ${cpMax.toFixed(3)}]`);
       }
     }
@@ -211,7 +214,7 @@ check("fly verdict sane", fly[0] >= 0 && fly[0] <= 5 && fly[2] > 5000,
     vlmToward.rc===0&&vlmAway.rc===0&&vlmDown.rc===0&&
     Math.abs(vlmToward.out[3]-vlmAway.out[3])>50&&vlmDown.out[3]<0,
     `lift toward=${vlmToward.out[3].toFixed(1)} away=${vlmAway.out[3].toFixed(1)} down=${vlmDown.out[3].toFixed(1)}`);
-  const rev=core.vlmWind(2,0.35,0.22,5,3,[-20,0,0],isa[0],0.008,24,6);
+  const rev=core.vlmWind(2,0.35,0.22,5,3,[-20*Math.cos(4*Math.PI/180),-20*Math.sin(4*Math.PI/180),0],isa[0],0.008,24,6); // exact reverse of headwind @4deg; pure [-20,0,0] has ~0 incidence
   const crossOnly=core.vlmWind(2,0.35,0.22,5,3,[0,0,20],isa[0],0.008,24,6);
   check("VLM wind: reversed lift negative, pure crosswind refused",
     rev.rc===0&&rev.out[3]<0&&crossOnly.rc!==0,
