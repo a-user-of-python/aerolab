@@ -281,8 +281,11 @@ progress{width:100%;height:20px}
 "use strict";
 /* AeroLab web app. Physics: shared C++ core compiled to WebAssembly
    (aerocore.js + aerocore.wasm, built by web/build_wasm.sh / CI).
-   This file contains NO physics of its own beyond unit conversion,
-   colour mapping and streamline tracing through the core's LBM field.
+   Solvers, effective wind and sweep series come from the core. JS only
+   does unit conversion, colour mapping, streamline tracing through the
+   core LBM field, and textbook derived display quantities (q/Mach readout,
+   lift/drag decomposition of core force vectors, Bernoulli colour modes
+   from captured run metadata).
    If the core fails to load, the page says so and computes nothing. */
 
 /* ---------- pure helpers (unit-tested in web/test_node.mjs) ---------- */
@@ -1089,13 +1092,16 @@ function solveLL(){
     addResult("Lifting-line refused",["Level 2","effective wind"],windRows(e),
       "Prandtl lifting-line assumes attached flow from ahead; it cannot represent reversed/pure-crosswind flow, so it refuses instead of returning headwind numbers. Use VLM (where valid) or Level 3 LBM."); return; }
   const sec=S.core.section($("naca").value.trim()||"0012",0,1e6);
-  const cla=sec.rc===0?sec.out[4]:2*Math.PI;
+  if(sec.rc!==0){ addResult("Lifting-line refused",["Level 2","effective wind"],
+    windRows(e).concat([["Error",S.core.lastError()||("code "+sec.rc)]]),
+    "Section Cl-alpha could not be computed for that NACA code; no substitute value is invented."); return; }
+  const cla=sec.out[4];
   const r=S.core.liftingLine(p.span,p.root,p.tip,e.alphaEff,cla);
   if(r.rc!==0){ addResult("Lifting-line failed",["Level 2"],[["Error",S.core.lastError()||("code "+r.rc)]]); return; }
   const names=["Cl","Cdi","Span efficiency e","Clα (per rad)","Induced angle αi (°)","Aspect ratio"];
   addResult("Prandtl lifting-line",["Level 2","effective wind","α_eff="+Pure.fmt(e.alphaEff)+"°","section Clα from NACA "+$("naca").value],
     windRows(e).concat(names.map((n,i)=>[n,Pure.fmt(r.out[i])])),
-    (windWarning(e)?windWarning(e)+" ":"")+"High-aspect-ratio, unswept assumption. Sideslip is labelled, not modelled by this 2D-span theory.");
+    (windWarning(e)?windWarning(e)+" ":"")+"High-aspect-ratio, unswept assumption. Section Cl-alpha from core section solve at alpha=0, Re=1e6 (thin-airfoil slope). Sideslip is labelled, not modelled by this 2D-span theory.");
 }
 function solveSection(){
   const e=env();
@@ -1397,6 +1403,7 @@ async function applyProject(p){
     setSI("sampleScale",p.sample.scale); await loadSample(); }
   if(!p.meshBase64&&!p.sample) clearOutputs();
   refreshEnv(); updateLegend(); draw();
+  return p.meshOmitted?(" Warning: "+p.meshOmitted+"."):"";
 }
 /* ---------- units ---------- */
 function setUnits(u){
@@ -1474,7 +1481,7 @@ function init(){
   $("loadLocal").onclick=async()=>{ try{
       const raw=localStorage.getItem("aerolab-project");
       if(!raw){ $("projectInfo").textContent="No saved project in this browser."; return; }
-      await applyProject(JSON.parse(raw)); $("projectInfo").textContent="Project loaded."; }
+      $("projectInfo").textContent="Project loaded."+await applyProject(JSON.parse(raw)); }
     catch(e){ $("projectInfo").textContent="Load failed: "+e.message; } };
   $("saveFile").onclick=()=>download("aerolab-project.json",
     JSON.stringify(projectJson(),null,2),"application/json");
